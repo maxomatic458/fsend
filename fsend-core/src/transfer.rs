@@ -2,7 +2,6 @@ use std::fmt::Debug;
 use std::io;
 use std::marker::PhantomData;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -125,15 +124,6 @@ impl Outgoing {
         self.offer.entries.iter().map(Node::size).sum()
     }
 
-    /// Each offered file's source and size.
-    pub(crate) fn files(&self) -> Vec<(PathBuf, u64)> {
-        let entries = self.offer.flatten();
-        (entries.iter().zip(&self.sources))
-            .filter(|(entry, _)| !entry.is_dir())
-            .map(|(entry, source)| (source.clone(), entry.size()))
-            .collect()
-    }
-
     pub(crate) fn encode(&mut self) -> Result<(), Error> {
         self.encoded = offer::encode(&self.offer).map_err(Error::Unsendable)?;
         Ok(())
@@ -171,22 +161,6 @@ impl Outgoing {
             .collect::<Result<_, _>>()?;
         Ok(Node::Dir { name, entries })
     }
-}
-
-/// Fails on the first of `files` that is gone or no longer its offered size.
-pub(crate) async fn unchanged(files: Arc<[(PathBuf, u64)]>) -> Result<(), Error> {
-    let check = move || {
-        for (path, size) in files.iter() {
-            match std::fs::metadata(path) {
-                Ok(metadata) if metadata.is_file() && metadata.len() == *size => {}
-                _ => return Err(Error::Changed(path.clone())),
-            }
-        }
-        Ok(())
-    };
-    tokio::task::spawn_blocking(check)
-        .await
-        .map_err(|_| Error::Internal("checking the files failed"))?
 }
 
 /// `.` goes by its real name.
@@ -446,7 +420,7 @@ fn remaining(entries: &[Entry], files: &[AcceptedFile]) -> u64 {
 }
 
 /// `decide_within` bounds each answer the receiver gives before the data
-/// flows, which may wait on its user; `None` waits as long as it takes.
+/// flows, which may wait on its user. `None` waits as long as it takes.
 pub async fn send_files(
     transport: &mut dyn Transport,
     outgoing: &Outgoing,
@@ -537,11 +511,10 @@ async fn send(
                 if reader.is_done() {
                     break;
                 }
-                window.ack(
-                    control
-                        .recv_within(IDLE_TIMEOUT, Timeout::ReceiverIdle)
-                        .await?,
-                )?;
+                let message = control
+                    .recv_within(IDLE_TIMEOUT, Timeout::ReceiverIdle)
+                    .await?;
+                window.ack(message)?;
                 continue;
             };
             let (frame, raw) = encoded.map_err(|_| Error::Internal("encoding a block failed"))?;
@@ -571,10 +544,10 @@ async fn send(
     }
 
     loop {
-        match control
+        let message = control
             .recv_within(IDLE_TIMEOUT, Timeout::ReceiverIdle)
-            .await?
-        {
+            .await?;
+        match message {
             ReceiverMessage::Done => return Ok(()),
             message => window.ack(message)?,
         }

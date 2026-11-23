@@ -10,7 +10,7 @@ pub const PATH: &str = "/relay";
 pub const MAX_FRAME_BYTES: usize = 32 * 1024;
 /// Binary bytes a client may send in a session: the largest sealed offer, and room to spare.
 pub const MAX_SIGNAL_BYTES: usize = limits::MAX_FRAME_BYTES + 64 * 1024;
-/// Receivers a served code takes at once; the relay pairs no more.
+/// Receivers the relay pairs with a served code at once.
 pub const MAX_RECEIVERS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +65,7 @@ pub enum ServerMessage {
         /// Seconds until the relay stops serving the code.
         expires_in: u32,
     },
-    /// A receiver joined the served code; it waits for an `attach` with `id`.
+    /// A receiver joined the served code and waits for an `attach` with `id`.
     Incoming {
         id: String,
     },

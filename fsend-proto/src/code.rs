@@ -18,6 +18,12 @@ pub const SERVED_PASSWORD_LEN: usize = 8;
 pub const SERVED_CODE_LEN: usize = SERVED_NAMEPLATE_LEN + SERVED_PASSWORD_LEN;
 /// 129 bits.
 pub const SERVE_KEY_LEN: usize = 25;
+/// Bytes of each value derived from a [`ServeKey`].
+const DERIVED_LEN: usize = 32;
+/// Keep the values derived from a key apart.
+const OWNER_LABEL: &str = "fsend owner";
+const PASSWORD_LABEL: &str = "fsend password";
+const NAMEPLATE_LABEL: &str = "fsend nameplate";
 
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -88,7 +94,7 @@ impl From<Nameplate> for String {
 pub struct Code(String);
 
 impl Code {
-    /// Joins a nameplate and a password of its kind; `None` unless the password is canonical.
+    /// Joins a nameplate and a password of its kind, if the password is canonical.
     pub fn new(nameplate: &Nameplate, password: &str) -> Option<Self> {
         let len = match nameplate.is_served() {
             true => SERVED_PASSWORD_LEN,
@@ -97,7 +103,7 @@ impl Code {
         is_canonical(password, len).then(|| Self(format!("{nameplate}{password}")))
     }
 
-    /// A fresh one-time code for the nameplate the relay assigned; `None` for a served one.
+    /// A fresh one-time code for the nameplate the relay assigned, unless it is a served one.
     pub fn with_random_password(nameplate: &Nameplate) -> Option<Self> {
         (!nameplate.is_served())
             .then(|| Self(format!("{nameplate}{}", random_symbols(PASSWORD_LEN))))
@@ -138,8 +144,8 @@ impl fmt::Display for Code {
 impl FromStr for Code {
     type Err = CodeError;
 
-    /// Parses [`CODE_LEN`] or [`SERVED_CODE_LEN`] symbols of [`ALPHABET`];
-    /// lowercase letters are upper-cased.
+    /// Parses [`CODE_LEN`] or [`SERVED_CODE_LEN`] symbols of [`ALPHABET`],
+    /// upper-casing lowercase letters.
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         let code = upper_symbols(input).map_err(CodeError::InvalidChar)?;
         match code.len() {
@@ -180,19 +186,19 @@ impl ServeKey {
 
     /// For the relay, which can tell the nameplate from it but not the password.
     pub fn owner(&self) -> Owner {
-        Owner(self.derive("fsend owner"))
+        Owner(self.derive(OWNER_LABEL))
     }
 
     pub fn code(&self) -> Code {
-        let password = symbols(&self.derive("fsend password"), SERVED_PASSWORD_LEN);
+        let password = symbols(&self.derive(PASSWORD_LABEL), SERVED_PASSWORD_LEN);
         Code(format!("{}{password}", self.owner().nameplate()))
     }
 
-    fn derive(&self, info: &str) -> [u8; 32] {
-        let mut out = [0; 32];
+    fn derive(&self, label: &str) -> [u8; DERIVED_LEN] {
+        let mut out = [0; DERIVED_LEN];
         Hkdf::<Sha256>::new(None, self.0.as_bytes())
-            .expand(info.as_bytes(), &mut out)
-            .expect("32 bytes is a valid HKDF-SHA256 length");
+            .expand(label.as_bytes(), &mut out)
+            .expect("HKDF-SHA256 gives this many bytes");
         out
     }
 }
@@ -227,16 +233,16 @@ impl FromStr for ServeKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(type = "string"))]
 #[serde(try_from = "String", into = "String")]
-pub struct Owner([u8; 32]);
+pub struct Owner([u8; DERIVED_LEN]);
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("an owner is 32 bytes as lowercase hex")]
+#[error("an owner is {DERIVED_LEN} bytes as lowercase hex")]
 pub struct InvalidOwner;
 
 impl Owner {
     pub fn nameplate(&self) -> Nameplate {
         let hash = Sha256::new()
-            .chain_update(b"fsend nameplate")
+            .chain_update(NAMEPLATE_LABEL)
             .chain_update(self.0)
             .finalize();
         Nameplate(symbols(hash.as_slice(), SERVED_NAMEPLATE_LEN))
@@ -288,14 +294,16 @@ fn upper_symbols(input: &str) -> Result<String, char> {
     }
 }
 
-/// `len` symbols read off the first 16 bytes of `bytes`; for up to 16
+/// `len` symbols read off the start of `bytes` as a number. For up to 16
 /// symbols, each is uniform to within 2^-45.
 fn symbols(bytes: &[u8], len: usize) -> String {
-    let mut n = u128::from_be_bytes(bytes[..16].try_into().expect("at least 16 bytes"));
+    let start = bytes[..size_of::<u128>()].try_into();
+    let mut n = u128::from_be_bytes(start.expect("enough bytes for a u128"));
+    let base = ALPHABET.len() as u128;
     (0..len)
         .map(|_| {
-            let symbol = ALPHABET[(n % 36) as usize] as char;
-            n /= 36;
+            let symbol = ALPHABET[(n % base) as usize] as char;
+            n /= base;
             symbol
         })
         .collect()

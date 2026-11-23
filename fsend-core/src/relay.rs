@@ -20,7 +20,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PEER_TIMEOUT: Duration = Duration::from_secs(60);
 /// For the receiver's user; the relay's deadline comes first.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-/// For anything from the relay, pings included, while serving; it pings every 20 seconds.
+/// For anything from the relay while serving, pings included. It pings every 20 seconds.
 const RELAY_SILENCE: Duration = Duration::from_secs(60);
 /// In order of preference.
 const TRANSPORTS: [Transport; 2] = [Transport::Iroh, Transport::Webrtc];
@@ -325,7 +325,7 @@ async fn recv(ws: &mut WsStream, wait: Duration) -> Result<Frame, Error> {
         .map_err(|_| Error::Timeout(Timeout::Relay))?
 }
 
-/// `None` for pings and pongs; a relay `error` fails.
+/// `None` for pings and pongs. A relay `error` fails.
 fn decode(next: Option<Result<Message, tungstenite::Error>>) -> Option<Result<Frame, Error>> {
     match next {
         Some(Ok(Message::Text(text))) => Some(match serde_json::from_str(&text) {

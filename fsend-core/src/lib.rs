@@ -2,6 +2,7 @@ mod checksum;
 mod client;
 mod iroh;
 mod relay;
+mod serve;
 mod status;
 mod transfer;
 mod webrtc;
@@ -14,8 +15,9 @@ use fsend_proto::peer::{ErrorReport, offer::OfferError};
 use thiserror::Error;
 
 pub use async_trait::async_trait;
-pub use client::{Client, Decline, ReceiveHandler, ServeEvent, ServeOptions};
+pub use client::{Client, ReceiveHandler};
 pub use fsend_proto as proto;
+pub use serve::{Decline, ServeEvent, ServeOptions};
 pub use status::ServeStatus;
 pub use tokio_util::sync::CancellationToken;
 pub use transfer::{ConnectionKind, Event, Outgoing, build_offer};

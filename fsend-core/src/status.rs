@@ -46,7 +46,7 @@ impl ServeStatus {
         }
     }
 
-    /// Bytes per second over the last few seconds, as of `now`; meant to be
+    /// Bytes per second over the last few seconds, as of `now`. Meant to be
     /// asked about once a second.
     pub fn rate(&mut self, now: Instant) -> u64 {
         while (self.samples.front()).is_some_and(|&(at, _)| now.duration_since(at) > RATE_WINDOW) {

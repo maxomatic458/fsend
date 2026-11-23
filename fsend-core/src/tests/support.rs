@@ -312,7 +312,7 @@ async fn listen<Out: Message + Debug, In: PeerMessage>(control: &mut Control<Out
 }
 
 /// Plays a receiver that opens with `raw`; returns what the sender said.
-async fn fake_receiver(receiver: &mut Box<dyn Transport>, raw: &[u8]) -> Vec<SenderMessage> {
+pub async fn fake_receiver(receiver: &mut Box<dyn Transport>, raw: &[u8]) -> Vec<SenderMessage> {
     let mut control = ReceiverControl::new(receiver.control().await.unwrap());
     control.send_frame(raw).await.unwrap();
     let got = listen(&mut control).await;

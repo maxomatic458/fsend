@@ -311,6 +311,38 @@ async fn control_messages_round_trip_over_a_byte_stream() {
     ));
 }
 
+#[tokio::test]
+async fn a_receiver_that_does_not_decide_in_time_is_given_up_on() {
+    let Peers {
+        mut sender,
+        mut receiver,
+        ..
+    } = pair().await;
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("a.txt"), b"hello");
+    let outgoing = build_offer(&[dir.path().join("a.txt")]).unwrap();
+    let mut on_send = |_: Event<'_>| {};
+    let send = send_files(
+        sender.as_mut(),
+        &outgoing,
+        true,
+        Some(Duration::from_millis(100)),
+        &mut on_send,
+        CancellationToken::new(),
+    );
+    // Opens the control stream and never answers.
+    let (heard, sent) = tokio::join!(fake_receiver(&mut receiver, &[]), send);
+
+    assert!(
+        matches!(sent, Err(Error::Timeout(Timeout::ReceiverUndecided))),
+        "{sent:?}"
+    );
+    assert!(
+        matches!(heard.as_slice(), [SenderMessage::Error(report)] if report.code == ErrorCode::Timeout),
+        "{heard:?}"
+    );
+}
+
 #[test]
 fn errors_tell_the_peer_what_it_needs_to_know() {
     let code = |error: Error| report(&error).map(|report| report.code);

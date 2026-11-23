@@ -224,7 +224,7 @@ impl Relay {
         }
     }
 
-    /// Stops serving, unless another server took over; waiting joins hear `peer_left`.
+    /// Stops serving unless another server took over. Waiting joins hear `peer_left`.
     fn unserve(&self, nameplate: &Nameplate, served: &Arc<Served>) {
         let mut slots = self.slots();
         if matches!(slots.get(nameplate), Some(Slot::Served(current)) if Arc::ptr_eq(current, served))
@@ -400,7 +400,7 @@ async fn join(ws: Socket, relay: Arc<Relay>, nameplate: Nameplate, transports: V
 }
 
 /// Serves the code of `owner` until the connection closes, the code expires or
-/// another connection takes it over; each join is announced as `incoming`.
+/// another connection takes it over. Each join is announced as `incoming`.
 async fn serve(mut ws: Socket, relay: Arc<Relay>, transports: Vec<Transport>, owner: Owner) {
     let Some(_active) = relay.reserve() else {
         return ws.fail(Error::Busy).await;

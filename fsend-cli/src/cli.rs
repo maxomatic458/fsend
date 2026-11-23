@@ -56,7 +56,7 @@ pub enum Mode {
         #[clap(long)]
         key: Option<ServeKey>,
 
-        /// Receivers served at once, up to 64; more are turned away until one is done.
+        /// Receivers served at once, up to 64. More are turned away until one is done.
         #[clap(
             long,
             default_value_t = 16,

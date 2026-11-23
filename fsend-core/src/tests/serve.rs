@@ -1,17 +1,20 @@
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Mutex;
 
-use fsend_proto::code::{Code, ServeKey};
+use fsend_proto::peer::resume::{Conflict, ConflictPolicy};
+use fsend_proto::peer::{Entry, Offer};
 use fsend_proto::relay::Error as RelayError;
+use fsend_proto::stats::Platform;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
 
 use super::*;
-use crate::build_offer;
 use crate::transfer::test_support::{
     APP, sample_tree, server_url, snapshot, start_server, start_server_with,
 };
+use crate::{ReceiveHandler, async_trait, build_offer};
 
 const OPTIONS: ServeOptions = ServeOptions {
     max_receivers: 16,
@@ -98,8 +101,8 @@ async fn receive(client: &Client, code: &Code, out: &Path) -> Result<(), Error> 
     (client.receive(code, out, &mut receiver, CancellationToken::new())).await
 }
 
-/// Serves `album` from a fresh tree with `client` and `options` while `body`
-/// runs, then cancels the serve unless it ended; returns both results.
+/// Serves a fresh `album` with `client` and `options` while `body` runs, then
+/// cancels the serve unless it ended. Returns both results.
 async fn serving<T>(
     client: &Client,
     options: ServeOptions,
@@ -205,6 +208,77 @@ async fn a_wrong_code_fails_only_its_receiver() {
         "{lines:?}"
     );
     assert!(lines.contains(&"2 done".into()), "{lines:?}");
+}
+
+#[tokio::test]
+async fn a_flood_of_wrong_codes_turns_receivers_away_for_a_while() {
+    let host = client(start_server().await);
+    let (served, (wrong, later), fixture) = serving(&host, OPTIONS, async |fixture| {
+        let code = fixture.key.code();
+        let guess = Code::new(&code.nameplate(), "00000000").unwrap();
+        let mut wrong = 0;
+        let turned_away = loop {
+            let result = receive(&host, &guess, &fixture.out("guess")).await;
+            let guessed = matches!(result, Err(Error::Pairing(PairingError::WrongCode)));
+            if !guessed || wrong == 2 * WRONG_CODES as usize {
+                break result;
+            }
+            wrong += 1;
+            // The server counts it once its side ends too.
+            let failed = Error::Pairing(PairingError::WrongCode);
+            fixture
+                .log
+                .wait_for(&format!("{wrong} failed: {failed}"))
+                .await;
+        };
+        assert!(
+            matches!(turned_away, Err(Error::Relay(RelayError::SenderBusy))),
+            "{turned_away:?}"
+        );
+        // Enough time for the next try.
+        tokio::time::sleep(Duration::from_secs_f64(1.5 / WRONG_CODES_PER_SEC)).await;
+        (wrong, receive(&host, &code, &fixture.out("later")).await)
+    })
+    .await;
+
+    assert!(matches!(served, Err(Error::Cancelled)), "{served:?}");
+    // A burst gets through, and little more while it refills.
+    assert!((WRONG_CODES as usize..2 * WRONG_CODES as usize).contains(&wrong));
+    later.unwrap();
+    assert!(fixture.received(&fixture.out("later")));
+    let lines = fixture.log.lines();
+    assert!(lines.contains(&"declined WrongCodes".into()), "{lines:?}");
+}
+
+#[tokio::test]
+async fn cancelling_a_serve_ends_its_transfers() {
+    let host = client(start_server().await);
+    let (served, received, _) = serving(&host, OPTIONS, async |fixture| {
+        let (open, gate) = oneshot::channel();
+        let mut deciding = Receiver { gate: Some(gate) };
+        let out = fixture.out("out");
+        let code = fixture.key.code();
+        let receiving = host.receive(&code, &out, &mut deciding, CancellationToken::new());
+        let cancelling = async {
+            fixture.log.wait_for("1 paired").await;
+            fixture.cancel.cancel();
+            let cancelled = format!("1 failed: {}", Error::Cancelled);
+            fixture.log.wait_for(&cancelled).await;
+            open.send(()).unwrap();
+        };
+        tokio::join!(receiving, cancelling).0
+    })
+    .await;
+
+    assert!(matches!(served, Err(Error::Cancelled)), "{served:?}");
+    // The receiver accepts after the server left.
+    assert!(
+        matches!(
+            received,
+            Err(Error::Relay(RelayError::PeerLeft) | Error::RelayLost(_))
+        ),
+        "{received:?}"
+    );
 }
 
 #[tokio::test]
@@ -435,7 +509,7 @@ impl Proxy {
         Self { url, cut }
     }
 
-    /// Drops every connection open through it; later ones go through.
+    /// Drops every connection open through it. Later ones go through.
     fn cut(&self) {
         std::mem::take(&mut *self.cut.lock().unwrap()).cancel();
     }

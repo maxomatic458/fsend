@@ -4,6 +4,7 @@ use axum::http::HeaderName;
 use fsend_proto::relay::{MAX_RECEIVERS, VERSION};
 use fsend_server::Config;
 use serde_json::json;
+use tokio::time::timeout;
 
 mod support;
 use support::{Client, attach, join, owner, serve, start};
@@ -152,6 +153,30 @@ async fn serving_a_code_again_takes_it_over() {
     first.expect_error("replaced").await;
     // The first one leaving did not take the code with it.
     join_and_attach(&url, &mut second, &nameplate).await;
+}
+
+#[tokio::test]
+async fn a_server_that_stops_answering_pings_loses_its_code() {
+    let url = start(Config {
+        ping_interval: Duration::from_millis(50),
+        ..Config::default()
+    })
+    .await;
+    // A client that reads answers pings, one that has gone quiet does not.
+    let (mut alive, alive_plate) = Client::serve(&url, &owner().0, &["webrtc"]).await;
+    let (_gone, gone_plate) = Client::serve(&url, &owner().0, &["webrtc"]).await;
+    let reading = timeout(Duration::from_millis(400), alive.frame()).await;
+    assert!(
+        reading.is_err(),
+        "the answering server is kept: {reading:?}"
+    );
+
+    Client::join(&url, &gone_plate, &["webrtc"])
+        .await
+        .expect_error("not_serving")
+        .await;
+    let _receiver = Client::join(&url, &alive_plate, &["webrtc"]).await;
+    alive.incoming().await;
 }
 
 #[tokio::test]

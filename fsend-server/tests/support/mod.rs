@@ -114,7 +114,7 @@ impl Client {
         client
     }
 
-    /// Serves the code `owner` stands for; returns the connection and the code's nameplate.
+    /// Serves the code `owner` stands for. Returns the connection and the code's nameplate.
     pub async fn serve(url: &str, owner: &str, transports: &[&str]) -> (Self, String) {
         let mut client = Self::connect(url).await;
         client.send(serve(owner, transports)).await;

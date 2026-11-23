@@ -68,7 +68,6 @@ pub async fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
     .await
 }
 
-/// 16 random bytes as hex.
 fn random_token() -> String {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).expect("the system random number generator is unavailable");
