@@ -6,15 +6,13 @@ use fsend_proto::peer::FSEND_ALPN;
 use iroh::endpoint::{BindError, ConnectError, Connection, ConnectionError, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr, Watcher};
 
-use crate::Error;
 use crate::transfer::{ByteStream, ConnectionKind, Transport};
+use crate::{Error, Timeout};
 
 /// For a home relay and a direct address.
 const ADDR_TIMEOUT: Duration = Duration::from_secs(15);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
-
-const PEER_TIMEOUT: &str = "the peer did not connect in time";
 
 const CLOSE_OK: u32 = 0;
 const CLOSE_ERR: u32 = 1;
@@ -152,7 +150,7 @@ impl IrohTransfer {
         };
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, accept)
             .await
-            .map_err(|_| Error::Timeout(PEER_TIMEOUT))??;
+            .map_err(|_| Error::Timeout(Timeout::Connect))??;
         tracing::info!("receiver connected");
         Ok(Self {
             conn,
@@ -165,7 +163,7 @@ impl IrohTransfer {
         let addr = Self::addr_from_connection_info(peer)?;
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(addr, FSEND_ALPN))
             .await
-            .map_err(|_| Error::Timeout(PEER_TIMEOUT))??;
+            .map_err(|_| Error::Timeout(Timeout::Connect))??;
         tracing::info!("connected to sender");
         Ok(Self {
             conn,

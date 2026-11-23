@@ -13,8 +13,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 use cli::{Args, Mode, OnConflict};
 use config::{Config, ConfigError};
 use fsend_core::{
-    CancellationToken, Client, ConnectionKind, Error, Event, Outgoing, ReceiveHandler, async_trait,
-    build_offer,
+    CancellationToken, Client, ConnectionKind, Error, Event, Outgoing, ReceiveHandler,
+    ServeOptions, async_trait, build_offer,
 };
 use fsend_proto::code::Code;
 use fsend_proto::peer::checksum::{self, Algorithm};
@@ -26,6 +26,7 @@ use url::Url;
 
 mod cli;
 mod config;
+mod serve;
 
 const APP: &str = concat!("fsend-cli ", env!("CARGO_PKG_VERSION"));
 
@@ -63,19 +64,28 @@ async fn run() -> color_eyre::Result<()> {
         telemetry: config.telemetry,
     };
     match args.mode {
-        Mode::Send {
-            files,
-            no_compression,
-            ..
-        } => {
+        Mode::Send { files, offering } => {
             run_send(
                 &client,
                 &config.download_url,
                 files,
-                !no_compression,
+                !offering.no_compression,
                 config.checksums,
             )
             .await?
+        }
+        Mode::Serve {
+            files,
+            key,
+            max_receivers,
+            offering,
+        } => {
+            let options = ServeOptions {
+                max_receivers,
+                compress: !offering.no_compression,
+            };
+            let url = &config.download_url;
+            serve::run_serve(&client, url, files, key, options, config.checksums).await?
         }
         Mode::Receive {
             on_conflict,
@@ -641,9 +651,7 @@ mod tests {
         let parse = |args: &[&str]| {
             let args = ["fsend", "send"].iter().chain(args);
             match Args::try_parse_from(args).map(|args| args.mode) {
-                Ok(Mode::Send {
-                    files, checksums, ..
-                }) => Ok((files.len(), checksums)),
+                Ok(Mode::Send { files, offering }) => Ok((files.len(), offering.checksums)),
                 Ok(_) => unreachable!("a send"),
                 Err(e) => Err(e.kind()),
             }
@@ -658,6 +666,37 @@ mod tests {
             parse(&["--checksums=md5", "a"]),
             Err(clap::error::ErrorKind::ValueValidation)
         );
+    }
+
+    #[test]
+    fn serving_takes_a_key_and_a_limit_the_relay_allows() {
+        let parse = |args: &[&str]| {
+            let args = ["fsend", "serve"].iter().chain(args).chain(&["a"]);
+            match Args::try_parse_from(args).map(|args| args.mode) {
+                Ok(Mode::Serve {
+                    key, max_receivers, ..
+                }) => Ok((key.map(|key| key.to_string()), max_receivers)),
+                Ok(_) => unreachable!("a serve"),
+                Err(e) => Err(e.kind()),
+            }
+        };
+        assert_eq!(parse(&[]), Ok((None, 16)));
+        let key = "0123456789abcdefghijklmno";
+        assert_eq!(
+            parse(&["--key", key, "--max-receivers", "64"]),
+            Ok((Some(key.to_uppercase()), 64))
+        );
+        for bad in [
+            &["--key", "0123"][..],
+            &["--max-receivers", "0"],
+            &["--max-receivers", "65"],
+        ] {
+            assert_eq!(
+                parse(bad),
+                Err(clap::error::ErrorKind::ValueValidation),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

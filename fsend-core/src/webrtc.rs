@@ -24,8 +24,8 @@ use webrtc::runtime::TokioRuntime;
 
 use fsend_proto::peer::limits::WINDOW;
 
-use crate::Error;
 use crate::transfer::{ByteStream, ConnectionKind, Transport};
+use crate::{Error, Timeout};
 
 const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun:stun.l.google.com:19302",
@@ -420,7 +420,7 @@ impl WebRtcTransfer {
     pub async fn wait_connected(&mut self) -> Result<(), Error> {
         tokio::time::timeout(CONNECT_TIMEOUT, self.connected())
             .await
-            .map_err(|_| Error::Timeout("the peer did not connect in time"))?
+            .map_err(|_| Error::Timeout(Timeout::Connect))?
     }
 
     async fn connected(&mut self) -> Result<(), Error> {

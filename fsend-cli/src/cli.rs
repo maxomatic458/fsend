@@ -1,8 +1,10 @@
 use std::path::PathBuf;
 
+use clap::builder::RangedU64ValueParser;
 use clap::{Parser, ValueEnum};
-use fsend_proto::code::Code;
+use fsend_proto::code::{Code, ServeKey};
 use fsend_proto::peer::checksum::Algorithm;
+use fsend_proto::relay::MAX_RECEIVERS;
 use url::Url;
 
 #[derive(Parser)]
@@ -40,22 +42,30 @@ pub enum Mode {
         #[clap(required = true)]
         files: Vec<PathBuf>,
 
-        /// Send the data as is instead of zstd-compressed.
-        #[clap(long)]
-        no_compression: bool,
+        #[clap(flatten)]
+        offering: Offering,
+    },
+    /// Serve files or folders to any number of receivers under one code.
+    #[clap(name = "serve")]
+    Serve {
+        /// Files or folders to serve.
+        #[clap(required = true)]
+        files: Vec<PathBuf>,
 
-        /// Offer checksums of all files. `sha256` or `none` (default).
-        /// This can be set in the config file.
+        /// Serve under the code of an earlier serve, with the key it printed.
+        #[clap(long)]
+        key: Option<ServeKey>,
+
+        /// Receivers served at once, up to 64; more are turned away until one is done.
         #[clap(
             long,
-            value_name = "ALGORITHM",
-            num_args = 0..=1,
-            require_equals = true,
-            default_value = "none",
-            default_missing_value = "sha256",
-            value_parser = checksums
+            default_value_t = 16,
+            value_parser = RangedU64ValueParser::<usize>::new().range(1..=MAX_RECEIVERS as u64)
         )]
-        checksums: std::option::Option<Algorithm>,
+        max_receivers: usize,
+
+        #[clap(flatten)]
+        offering: Offering,
     },
     /// Receive files or folders using a share code.
     #[clap(name = "receive", aliases = &["r"])]
@@ -82,6 +92,27 @@ pub enum Mode {
     /// Print the path of the config file.
     #[clap(name = "config", aliases = &["c"])]
     Config,
+}
+
+/// How `send` and `serve` offer the files.
+#[derive(Clone, Copy, clap::Args)]
+pub struct Offering {
+    /// Send the data as is instead of zstd-compressed.
+    #[clap(long)]
+    pub no_compression: bool,
+
+    /// Offer checksums of all files. `sha256` or `none` (default).
+    /// This can be set in the config file.
+    #[clap(
+        long,
+        value_name = "ALGORITHM",
+        num_args = 0..=1,
+        require_equals = true,
+        default_value = "none",
+        default_missing_value = "sha256",
+        value_parser = checksums
+    )]
+    pub checksums: std::option::Option<Algorithm>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]

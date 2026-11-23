@@ -272,6 +272,7 @@ pub async fn run_offer(peers: Peers, outgoing: &Outgoing, out: &Path, opts: RunO
         sender.as_mut(),
         outgoing,
         !opts.no_compression,
+        None,
         &mut on_send,
         sender_cancel,
     );
@@ -840,6 +841,7 @@ pub mod suite {
             sender.as_mut(),
             &outgoing,
             true,
+            None,
             &mut on_send,
             CancellationToken::new(),
         );
@@ -1002,6 +1004,7 @@ pub mod suite {
             sender.as_mut(),
             &outgoing,
             true,
+            None,
             &mut on_send,
             CancellationToken::new(),
         );
@@ -1100,6 +1103,7 @@ pub mod suite {
             sender.as_mut(),
             &outgoing,
             true,
+            None,
             &mut on_send,
             CancellationToken::new(),
         );

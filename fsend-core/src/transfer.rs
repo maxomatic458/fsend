@@ -2,6 +2,7 @@ use std::fmt::Debug;
 use std::io;
 use std::marker::PhantomData;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -27,14 +28,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Error, ReceiveHandler, checksum};
+use crate::{Error, ReceiveHandler, Timeout, checksum};
 
 const BUF_SIZE: usize = 64 * 1024;
 /// Data blocks compressed at once.
 const COMPRESS_WORKERS: usize = 4;
-
-const SENDER_IDLE: &str = "the sender stopped sending";
-const RECEIVER_IDLE: &str = "the receiver stopped responding";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event<'a> {
@@ -127,6 +125,15 @@ impl Outgoing {
         self.offer.entries.iter().map(Node::size).sum()
     }
 
+    /// Each offered file's source and size.
+    pub(crate) fn files(&self) -> Vec<(PathBuf, u64)> {
+        let entries = self.offer.flatten();
+        (entries.iter().zip(&self.sources))
+            .filter(|(entry, _)| !entry.is_dir())
+            .map(|(entry, source)| (source.clone(), entry.size()))
+            .collect()
+    }
+
     pub(crate) fn encode(&mut self) -> Result<(), Error> {
         self.encoded = offer::encode(&self.offer).map_err(Error::Unsendable)?;
         Ok(())
@@ -164,6 +171,22 @@ impl Outgoing {
             .collect::<Result<_, _>>()?;
         Ok(Node::Dir { name, entries })
     }
+}
+
+/// Fails on the first of `files` that is gone or no longer its offered size.
+pub(crate) async fn unchanged(files: Arc<[(PathBuf, u64)]>) -> Result<(), Error> {
+    let check = move || {
+        for (path, size) in files.iter() {
+            match std::fs::metadata(path) {
+                Ok(metadata) if metadata.is_file() && metadata.len() == *size => {}
+                _ => return Err(Error::Changed(path.clone())),
+            }
+        }
+        Ok(())
+    };
+    tokio::task::spawn_blocking(check)
+        .await
+        .map_err(|_| Error::Internal("checking the files failed"))?
 }
 
 /// `.` goes by its real name.
@@ -352,7 +375,7 @@ impl<Out: Message + Debug, In: PeerMessage> Control<Out, In> {
         }
     }
 
-    async fn recv_within(&mut self, limit: Duration, what: &'static str) -> Result<In, Error> {
+    async fn recv_within(&mut self, limit: Duration, what: Timeout) -> Result<In, Error> {
         timeout(limit, self.recv())
             .await
             .map_err(|_| Error::Timeout(what))?
@@ -422,10 +445,13 @@ fn remaining(entries: &[Entry], files: &[AcceptedFile]) -> u64 {
         .sum()
 }
 
+/// `decide_within` bounds each answer the receiver gives before the data
+/// flows, which may wait on its user; `None` waits as long as it takes.
 pub async fn send_files(
     transport: &mut dyn Transport,
     outgoing: &Outgoing,
     compress: bool,
+    decide_within: Option<Duration>,
     on_event: &mut (dyn FnMut(Event<'_>) + Send),
     cancel: CancellationToken,
 ) -> Result<(), Error> {
@@ -439,6 +465,7 @@ pub async fn send_files(
                 &entries,
                 &outgoing.sources,
                 compress,
+                decide_within,
                 on_event,
             );
             let result = cancellable(&cancel, send).await;
@@ -464,10 +491,10 @@ async fn send(
     entries: &[Entry],
     sources: &[PathBuf],
     compress: bool,
+    decide_within: Option<Duration>,
     on_event: &mut (dyn FnMut(Event<'_>) + Send),
 ) -> Result<(), Error> {
-    // No timeout: the receiver's user may be deciding about conflicts.
-    let mut answer = control.recv().await?;
+    let mut answer = decision(control, decide_within).await?;
     if let ReceiverMessage::Check { files } = answer {
         offer::check_lengths(entries, &files).map_err(protocol)?;
         let sources = (files.iter())
@@ -475,7 +502,7 @@ async fn send(
             .collect();
         let hashes = fingerprints(sources).await?;
         control.send(&SenderMessage::Hashes { hashes }).await?;
-        answer = control.recv().await?;
+        answer = decision(control, decide_within).await?;
     }
     let (files, size) = match answer {
         ReceiverMessage::Accept { files, window } => (files, window),
@@ -510,7 +537,11 @@ async fn send(
                 if reader.is_done() {
                     break;
                 }
-                window.ack(control.recv_within(IDLE_TIMEOUT, RECEIVER_IDLE).await?)?;
+                window.ack(
+                    control
+                        .recv_within(IDLE_TIMEOUT, Timeout::ReceiverIdle)
+                        .await?,
+                )?;
                 continue;
             };
             let (frame, raw) = encoded.map_err(|_| Error::Internal("encoding a block failed"))?;
@@ -531,19 +562,32 @@ async fn send(
                     return Err(window.last_word(control, lost).await);
                 }
                 Ok(Err(e)) => return Err(e),
-                Err(_) => return Err(Error::Timeout(RECEIVER_IDLE)),
+                Err(_) => return Err(Error::Timeout(Timeout::ReceiverIdle)),
             }
         }
         timeout(IDLE_TIMEOUT, data.shutdown())
             .await
-            .map_err(|_| Error::Timeout(RECEIVER_IDLE))??;
+            .map_err(|_| Error::Timeout(Timeout::ReceiverIdle))??;
     }
 
     loop {
-        match control.recv_within(IDLE_TIMEOUT, RECEIVER_IDLE).await? {
+        match control
+            .recv_within(IDLE_TIMEOUT, Timeout::ReceiverIdle)
+            .await?
+        {
             ReceiverMessage::Done => return Ok(()),
             message => window.ack(message)?,
         }
+    }
+}
+
+async fn decision(
+    control: &mut SenderControl,
+    limit: Option<Duration>,
+) -> Result<ReceiverMessage, Error> {
+    match limit {
+        Some(limit) => control.recv_within(limit, Timeout::ReceiverUndecided).await,
+        None => control.recv().await,
     }
 }
 
@@ -754,7 +798,7 @@ async fn receive(
     let mut incoming = if remaining(entries, &files) > 0 {
         let stream = tokio::select! {
             stream = timeout(IDLE_TIMEOUT, transport.data()) => {
-                stream.map_err(|_| Error::Timeout(SENDER_IDLE))??
+                stream.map_err(|_| Error::Timeout(Timeout::SenderIdle))??
             }
             message = control.recv() => return Err(message?.unexpected()),
         };
@@ -933,7 +977,7 @@ impl Incoming {
             }
             let n = tokio::select! {
                 read = timeout(IDLE_TIMEOUT, self.stream.read(&mut self.buf)) => {
-                    read.map_err(|_| Error::Timeout(SENDER_IDLE))??
+                    read.map_err(|_| Error::Timeout(Timeout::SenderIdle))??
                 }
                 // The sender says nothing while it sends.
                 message = control.recv() => return Err(message?.unexpected()),

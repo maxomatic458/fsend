@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use fsend_proto::code::Code;
+use fsend_proto::code::{Code, ServeKey};
 use fsend_proto::pairing::{Channel, ConnectionInfo, PairingError, Pake, Role, Sealed, Signal};
 use fsend_proto::peer::{Offer, offer};
 use fsend_proto::relay::{ClientMessage, PATH, ServerMessage, Transport, VERSION};
@@ -11,8 +11,8 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use url::Url;
 
-use crate::Error;
 use crate::transfer::Outgoing;
+use crate::{Error, Timeout};
 
 /// For connecting and for each reply of the relay.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -20,6 +20,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PEER_TIMEOUT: Duration = Duration::from_secs(60);
 /// For the receiver's user; the relay's deadline comes first.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// For anything from the relay, pings included, while serving; it pings every 20 seconds.
+const RELAY_SILENCE: Duration = Duration::from_secs(60);
 /// In order of preference.
 const TRANSPORTS: [Transport; 2] = [Transport::Iroh, Transport::Webrtc];
 
@@ -67,15 +69,101 @@ pub async fn pair_as_sender(
     else {
         return Err(protocol("expected created"));
     };
-    let code = Code::with_random_password(&nameplate);
+    let code = Code::with_random_password(&nameplate)
+        .ok_or_else(|| protocol("a served nameplate for a one-time code"))?;
     show_code(&code);
 
     let wait = Duration::from_secs(expires_in.into()) + CONNECT_TIMEOUT;
+    offer(ws, &code, app, outgoing, wait).await
+}
+
+/// Once paired within `wait`, proves the code and offers `outgoing`.
+async fn offer(
+    mut ws: WsStream,
+    code: &Code,
+    app: &str,
+    outgoing: &Outgoing,
+    wait: Duration,
+) -> Result<Relay, Error> {
     let (transport, _) = recv_paired(&mut ws, wait).await?;
-    let mut relay = handshake(ws, &code, Role::Sender, transport, app).await?;
+    let mut relay = handshake(ws, code, Role::Sender, transport, app).await?;
     let frames = relay.channel.seal_plaintext(&outgoing.encoded);
     relay.send_frames(frames).await?;
     Ok(relay)
+}
+
+/// The connection that serves a code and hears of each receiver that joins.
+pub struct Serving {
+    ws: WsStream,
+    /// How long the relay serves the code.
+    pub expires_in: Duration,
+}
+
+pub async fn serve(server_url: &Url, key: &ServeKey) -> Result<Serving, Error> {
+    let mut ws = connect(server_url).await?;
+    send(
+        &mut ws,
+        &ClientMessage::Serve {
+            version: VERSION,
+            transports: TRANSPORTS.to_vec(),
+            owner: key.owner(),
+        },
+    )
+    .await?;
+    match recv_message(&mut ws, CONNECT_TIMEOUT).await? {
+        ServerMessage::Serving {
+            nameplate,
+            expires_in,
+        } if nameplate == key.code().nameplate() => Ok(Serving {
+            ws,
+            expires_in: Duration::from_secs(expires_in.into()),
+        }),
+        _ => Err(protocol("expected serving")),
+    }
+}
+
+impl Serving {
+    /// The id of the next receiver that joins.
+    pub async fn incoming(&mut self) -> Result<String, Error> {
+        let next = async {
+            loop {
+                let next = timeout(RELAY_SILENCE, self.ws.next())
+                    .await
+                    .map_err(|_| Error::RelayLost("the relay stopped answering".into()))?;
+                if let Some(frame) = decode(next) {
+                    return frame;
+                }
+            }
+        };
+        match next.await? {
+            Frame::Message(ServerMessage::Incoming { id }) => Ok(id),
+            _ => Err(protocol("expected incoming")),
+        }
+    }
+
+    /// Turns the receiver away.
+    pub async fn decline(&mut self, id: String) -> Result<(), Error> {
+        send(&mut self.ws, &ClientMessage::Decline { id }).await
+    }
+}
+
+/// Pairs with the receiver `id` of the served `code` over a connection of
+/// its own, and offers `outgoing`.
+pub async fn attach(
+    server_url: &Url,
+    app: &str,
+    code: &Code,
+    id: String,
+    outgoing: &Outgoing,
+) -> Result<Relay, Error> {
+    let mut ws = connect(server_url).await?;
+    let attach = ClientMessage::Attach {
+        version: VERSION,
+        nameplate: code.nameplate(),
+        id,
+    };
+    send(&mut ws, &attach).await?;
+    offer(ws, code, app, outgoing, CONNECT_TIMEOUT).await
 }
 
 /// Returns the sender's offer, validated.
@@ -227,24 +315,31 @@ enum Frame {
 async fn recv(ws: &mut WsStream, wait: Duration) -> Result<Frame, Error> {
     let next = async {
         loop {
-            match ws.next().await {
-                Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
-                    Ok(ServerMessage::Error { code }) => return Err(Error::Relay(code)),
-                    Ok(message) => return Ok(Frame::Message(message)),
-                    Err(_) => return Err(protocol("invalid relay message")),
-                },
-                Some(Ok(Message::Binary(data))) => return Ok(Frame::Signal(data.to_vec())),
-                Some(Ok(Message::Close(_))) | None => {
-                    return Err(Error::RelayLost("the relay closed the connection".into()));
-                }
-                Some(Ok(_)) => {}
-                Some(Err(error)) => return Err(error.into()),
+            if let Some(frame) = decode(ws.next().await) {
+                return frame;
             }
         }
     };
     timeout(wait, next)
         .await
-        .map_err(|_| Error::Timeout("waiting for the relay or the other side"))?
+        .map_err(|_| Error::Timeout(Timeout::Relay))?
+}
+
+/// `None` for pings and pongs; a relay `error` fails.
+fn decode(next: Option<Result<Message, tungstenite::Error>>) -> Option<Result<Frame, Error>> {
+    match next {
+        Some(Ok(Message::Text(text))) => Some(match serde_json::from_str(&text) {
+            Ok(ServerMessage::Error { code }) => Err(Error::Relay(code)),
+            Ok(message) => Ok(Frame::Message(message)),
+            Err(_) => Err(protocol("invalid relay message")),
+        }),
+        Some(Ok(Message::Binary(data))) => Some(Ok(Frame::Signal(data.to_vec()))),
+        Some(Ok(Message::Close(_))) | None => Some(Err(Error::RelayLost(
+            "the relay closed the connection".into(),
+        ))),
+        Some(Ok(_)) => None,
+        Some(Err(error)) => Some(Err(error.into())),
+    }
 }
 
 async fn recv_message(ws: &mut WsStream, wait: Duration) -> Result<ServerMessage, Error> {

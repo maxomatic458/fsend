@@ -13,7 +13,7 @@ use tokio::{
 };
 
 mod support;
-use support::{Client, start_at};
+use support::{Client, owner, start_at};
 
 /// A server keeping stats in a fresh database, and that database's path.
 async fn with_stats(dir: &Path) -> (SocketAddr, PathBuf) {
@@ -123,6 +123,31 @@ async fn each_token_counts_one_report() {
             "cli webrtc relay 23",
             "web webrtc unknown 7"
         ]
+    );
+}
+
+#[tokio::test]
+async fn receivers_of_a_served_code_get_a_token_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, database) = with_stats(dir.path()).await;
+    let url = format!("ws://{addr}/relay");
+    let (mut server, nameplate) = Client::serve(&url, &owner().0, &["webrtc"]).await;
+    for bytes in [5, 6] {
+        let mut receiver = Client::join(&url, &nameplate, &["webrtc"]).await;
+        let id = server.incoming().await;
+        let mut attached = Client::attach(&url, &nameplate, &id).await;
+        assert_eq!(
+            attached.recv().await,
+            json!({"type": "paired", "transport": "webrtc"}),
+            "the server reports nothing"
+        );
+        let paired = receiver.recv().await;
+        let token = paired["stats_token"].as_str().expect("a token");
+        assert_eq!(report(addr, web_report(token, bytes)).await, 204);
+    }
+    assert_eq!(
+        rows(&database).await,
+        ["web webrtc direct 5", "web webrtc direct 6"]
     );
 }
 

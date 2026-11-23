@@ -84,7 +84,9 @@ impl Config {
             download_url: args.download_url.clone().unwrap_or(self.download_url),
             telemetry: self.telemetry,
             checksums: match args.mode {
-                Mode::Send { checksums, .. } => checksums.or(self.checksums),
+                Mode::Send { offering, .. } | Mode::Serve { offering, .. } => {
+                    offering.checksums.or(self.checksums)
+                }
                 _ => self.checksums,
             },
         }
@@ -139,7 +141,9 @@ mod tests {
 
     /// The config for `fsend <args> receive`, or for `<args>` if it names a command.
     fn with_args(config: &str, args: &[&str]) -> Config {
-        let command = ["send", "receive"].iter().any(|c| args.contains(c));
+        let command = ["send", "serve", "receive"]
+            .iter()
+            .any(|c| args.contains(c));
         let receive: &[&str] = if command {
             &[]
         } else {
@@ -223,7 +227,7 @@ mod tests {
     }
 
     #[test]
-    fn checksums_come_from_the_file_unless_the_send_names_one() {
+    fn checksums_come_from_the_file_unless_the_command_names_one() {
         let sha256 = Some(Algorithm::Sha256);
         let file = r#"checksums = "sha256""#;
         assert_eq!(with_args("", &["send", "a"]).checksums, None);
@@ -232,6 +236,11 @@ mod tests {
             sha256
         );
         assert_eq!(with_args(file, &["send", "a"]).checksums, sha256);
+        assert_eq!(with_args(file, &["serve", "a"]).checksums, sha256);
+        assert_eq!(
+            with_args("", &["serve", "--checksums", "a"]).checksums,
+            sha256
+        );
         // `none` is the same as leaving the flag out.
         let none = with_args(file, &["send", "--checksums=none", "a"]);
         assert_eq!(none.checksums, sha256);

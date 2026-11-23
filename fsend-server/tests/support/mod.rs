@@ -110,11 +110,50 @@ impl Client {
 
     pub async fn join(url: &str, nameplate: &str, transports: &[&str]) -> Self {
         let mut client = Self::connect(url).await;
-        client
-            .send(json!({"type": "join", "version": VERSION, "nameplate": nameplate, "transports": transports}))
-            .await;
+        client.send(join(nameplate, transports)).await;
         client
     }
+
+    /// Serves the code `owner` stands for; returns the connection and the code's nameplate.
+    pub async fn serve(url: &str, owner: &str, transports: &[&str]) -> (Self, String) {
+        let mut client = Self::connect(url).await;
+        client.send(serve(owner, transports)).await;
+        let serving = client.recv().await;
+        assert_eq!(serving["type"], "serving", "{serving}");
+        let nameplate = serving["nameplate"].as_str().unwrap().to_owned();
+        (client, nameplate)
+    }
+
+    /// The id the relay announced for the next receiver.
+    pub async fn incoming(&mut self) -> String {
+        let incoming = self.recv().await;
+        assert_eq!(incoming["type"], "incoming", "{incoming}");
+        incoming["id"].as_str().unwrap().to_owned()
+    }
+
+    pub async fn attach(url: &str, nameplate: &str, id: &str) -> Self {
+        let mut client = Self::connect(url).await;
+        client.send(attach(nameplate, id)).await;
+        client
+    }
+}
+
+pub fn join(nameplate: &str, transports: &[&str]) -> Value {
+    json!({"type": "join", "version": VERSION, "nameplate": nameplate, "transports": transports})
+}
+
+pub fn serve(owner: &str, transports: &[&str]) -> Value {
+    json!({"type": "serve", "version": VERSION, "transports": transports, "owner": owner})
+}
+
+pub fn attach(nameplate: &str, id: &str) -> Value {
+    json!({"type": "attach", "version": VERSION, "nameplate": nameplate, "id": id})
+}
+
+/// A fresh owner, and the nameplate of its code.
+pub fn owner() -> (String, String) {
+    let owner = fsend_proto::code::ServeKey::random().owner();
+    (owner.to_string(), owner.nameplate().to_string())
 }
 
 pub async fn paired(url: &str) -> (Client, Client) {

@@ -2,6 +2,7 @@ mod checksum;
 mod client;
 mod iroh;
 mod relay;
+mod status;
 mod transfer;
 mod webrtc;
 
@@ -13,8 +14,9 @@ use fsend_proto::peer::{ErrorReport, offer::OfferError};
 use thiserror::Error;
 
 pub use async_trait::async_trait;
-pub use client::{Client, ReceiveHandler};
+pub use client::{Client, Decline, ReceiveHandler, ServeEvent, ServeOptions};
 pub use fsend_proto as proto;
+pub use status::ServeStatus;
 pub use tokio_util::sync::CancellationToken;
 pub use transfer::{ConnectionKind, Event, Outgoing, build_offer};
 
@@ -43,7 +45,7 @@ pub enum Error {
     #[error("lost the connection to the peer ({0}); a new session resumes where it stopped")]
     Disconnected(String),
     #[error("timed out: {0}")]
-    Timeout(&'static str),
+    Timeout(Timeout),
     #[error("transfer cancelled")]
     Cancelled,
     #[error("the peer cancelled the transfer{}", reason(.0))]
@@ -53,12 +55,29 @@ pub enum Error {
     /// The peer is not told.
     #[error("{} does not match its checksum; delete it to receive it again", .0.display())]
     ChecksumMismatch(PathBuf),
+    #[error("{} changed after it was offered; serve again to offer it as it is now", .0.display())]
+    Changed(PathBuf),
     #[error("the peer broke the protocol: {0}")]
     Protocol(String),
     #[error("{0}")]
     Io(io::Error),
     #[error("internal error: {0}")]
     Internal(&'static str),
+}
+
+/// What took too long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum Timeout {
+    #[error("waiting for the relay or the other side")]
+    Relay,
+    #[error("the peer did not connect in time")]
+    Connect,
+    #[error("the sender stopped sending")]
+    SenderIdle,
+    #[error("the receiver stopped responding")]
+    ReceiverIdle,
+    #[error("the receiver did not decide in time")]
+    ReceiverUndecided,
 }
 
 fn list(paths: &[PathBuf]) -> String {

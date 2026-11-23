@@ -319,7 +319,8 @@ fn errors_tell_the_peer_what_it_needs_to_know() {
         Some(ErrorCode::Io)
     );
     assert_eq!(code(Error::Protocol("x".into())), Some(ErrorCode::Protocol));
-    assert_eq!(code(Error::Timeout("x")), Some(ErrorCode::Timeout));
+    let idle = Error::Timeout(Timeout::ReceiverIdle);
+    assert_eq!(code(idle), Some(ErrorCode::Timeout));
     assert_eq!(code(Error::Internal("x")), Some(ErrorCode::Internal));
     // The peer already knows, cannot be told, or is better not told.
     assert_eq!(code(Error::ChecksumMismatch("a".into())), None);

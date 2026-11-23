@@ -13,19 +13,25 @@ export const MAX_BLOCK_BYTES = 1048576;
 
 export type Nameplate = string;
 
-export type ClientMessage = { "type": "create", version: number, transports: Array<Transport>, } | { "type": "join", version: number, nameplate: Nameplate, transports: Array<Transport>, };
+export type Owner = string;
+
+export type ClientMessage = { "type": "create", version: number, transports: Array<Transport>, } | { "type": "join", version: number, nameplate: Nameplate, transports: Array<Transport>, } | { "type": "serve", version: number, transports: Array<Transport>, owner: Owner, } | { "type": "attach", version: number, nameplate: Nameplate, id: string, } | { "type": "decline", id: string, };
 
 export type ServerMessage = { "type": "created", nameplate: Nameplate, 
 /**
  * Seconds until an unjoined session expires.
  */
-expires_in: number, } | { "type": "paired", transport: Transport, 
+expires_in: number, } | { "type": "serving", nameplate: Nameplate, 
+/**
+ * Seconds until the relay stops serving the code.
+ */
+expires_in: number, } | { "type": "incoming", id: string, } | { "type": "paired", transport: Transport, 
 /**
  * The receiver's one-time token for its stats report, if the server keeps stats.
  */
 stats_token?: string, } | { "type": "error", code: RelayError, };
 
-export type RelayError = "version" | "not_found" | "expired" | "no_common_transport" | "peer_left" | "busy" | "protocol";
+export type RelayError = "version" | "not_found" | "expired" | "no_common_transport" | "peer_left" | "busy" | "not_serving" | "sender_busy" | "replaced" | "protocol";
 
 export type Transport = "iroh" | "webrtc";
 

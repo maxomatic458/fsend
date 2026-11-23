@@ -20,6 +20,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool};
 use tokio::time::Instant;
 use tracing::warn;
 
+use crate::random_token;
+
 /// Where the totals are read.
 const TOTALS_PATH: &str = "/transfer-stats";
 
@@ -80,7 +82,7 @@ impl Stats {
                 return None;
             }
         }
-        let token = token();
+        let token = random_token();
         tokens.insert(token.clone(), now + self.token_ttl);
         Some(token)
     }
@@ -159,10 +161,4 @@ fn name(variant: impl Serialize) -> String {
         Ok(serde_json::Value::String(name)) => name,
         _ => unreachable!("unit variants serialize to their names"),
     }
-}
-
-fn token() -> String {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).expect("the system random number generator is unavailable");
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::code::Nameplate;
+use crate::code::{Nameplate, Owner};
 use crate::peer::limits;
 
 /// The protocol version; the relay pairs only clients that speak it.
@@ -10,6 +10,8 @@ pub const PATH: &str = "/relay";
 pub const MAX_FRAME_BYTES: usize = 32 * 1024;
 /// Binary bytes a client may send in a session: the largest sealed offer, and room to spare.
 pub const MAX_SIGNAL_BYTES: usize = limits::MAX_FRAME_BYTES + 64 * 1024;
+/// Receivers a served code takes at once; the relay pairs no more.
+pub const MAX_RECEIVERS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -33,6 +35,20 @@ pub enum ClientMessage {
         nameplate: Nameplate,
         transports: Vec<Transport>,
     },
+    /// Serves the code of the key `owner` comes from, until the connection closes.
+    Serve {
+        version: u32,
+        transports: Vec<Transport>,
+        owner: Owner,
+    },
+    /// The server's own connection for the receiver `incoming` announced.
+    Attach {
+        version: u32,
+        nameplate: Nameplate,
+        id: String,
+    },
+    /// Over the serving connection: turns that receiver away as `sender_busy`.
+    Decline { id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +59,15 @@ pub enum ServerMessage {
         nameplate: Nameplate,
         /// Seconds until an unjoined session expires.
         expires_in: u32,
+    },
+    Serving {
+        nameplate: Nameplate,
+        /// Seconds until the relay stops serving the code.
+        expires_in: u32,
+    },
+    /// A receiver joined the served code; it waits for an `attach` with `id`.
+    Incoming {
+        id: String,
     },
     /// Sent to both sides once the receiver joined.
     Paired {
@@ -73,6 +98,12 @@ pub enum Error {
     PeerLeft,
     #[error("the relay is busy; try again later")]
     Busy,
+    #[error("nobody is serving this code right now")]
+    NotServing,
+    #[error("the sender has as many receivers as it takes; try again later")]
+    SenderBusy,
+    #[error("the code is now served from somewhere else")]
+    Replaced,
     #[error("the relay refused a message")]
     Protocol,
 }

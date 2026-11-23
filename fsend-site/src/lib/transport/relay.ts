@@ -245,6 +245,12 @@ function describe(error: RelayError): string {
             return "The other side left.";
         case "busy":
             return "The relay is busy. Try again in a moment.";
+        case "not_serving":
+            return "Nobody is serving this code right now.";
+        case "sender_busy":
+            return "The sender is serving as many receivers as it takes. Try again in a moment.";
+        case "replaced":
+            return "The code is now served from somewhere else.";
         case "protocol":
             return "The relay refused a message from this page. Reload it and try again.";
     }

@@ -28,6 +28,10 @@ pub struct Config {
     pub database: Option<PathBuf>,
     /// How long a receiver may take to report its transfer after pairing.
     pub stats_token_ttl: Duration,
+    /// How long one connection may serve a code.
+    pub serve_ttl: Duration,
+    /// How long a receiver of a served code waits for its server to attach.
+    pub attach_timeout: Duration,
 }
 
 impl Default for Config {
@@ -42,6 +46,8 @@ impl Default for Config {
             ip_header: None,
             database: None,
             stats_token_ttl: Duration::from_secs(48 * 60 * 60),
+            serve_ttl: Duration::from_secs(72 * 60 * 60),
+            attach_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -60,4 +66,11 @@ pub async fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await
+}
+
+/// 16 random bytes as hex.
+fn random_token() -> String {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).expect("the system random number generator is unavailable");
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

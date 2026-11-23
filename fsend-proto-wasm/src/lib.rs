@@ -44,7 +44,7 @@ pub fn code_link(site: &str, code: &str) -> Result<String, JsError> {
 #[wasm_bindgen(js_name = newCode)]
 pub fn new_code(nameplate: &str) -> Option<String> {
     let nameplate: Nameplate = nameplate.parse().ok()?;
-    Some(Code::with_random_password(&nameplate).to_string())
+    Some(Code::with_random_password(&nameplate)?.to_string())
 }
 
 /// The JSON `ServerMessage` in a relay text frame; throws on an invalid one.
@@ -379,7 +379,7 @@ mod bindings {
     use std::{env, fs, path::Path};
 
     use fsend_proto::{
-        code::NAMEPLATE_LEN,
+        code::{NAMEPLATE_LEN, Owner},
         pairing::{ConnectionInfo, Sealed},
         peer::{
             self, AcceptedFile, Cancel, CheckedFile, Entry, ErrorReport, Node, Offer,
@@ -400,6 +400,7 @@ mod bindings {
         let cfg = Config::new().with_large_int("number");
         let decls = [
             Nameplate::decl(&cfg),
+            Owner::decl(&cfg),
             ClientMessage::decl(&cfg),
             ServerMessage::decl(&cfg),
             relay::Error::decl(&cfg),
