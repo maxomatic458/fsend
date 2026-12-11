@@ -11,6 +11,7 @@ import type {
     PairingError,
     ParsedCode,
     Plan,
+    ServedCode,
     ReceiverMessage,
     Sealed,
     SenderMessage,
@@ -40,6 +41,15 @@ export const codeLink = (site: string, code: string): string => wasm.codeLink(si
 /** A fresh code for the nameplate the relay assigned, if it is valid. */
 export const newCode = (nameplate: string): string | undefined => wasm.newCode(nameplate);
 
+/** The relay's part of a valid code. */
+export const nameplateOf = (code: string): string => wasm.nameplateOf(code);
+
+/** A fresh key to serve a code under. */
+export const newServeKey = (): string => wasm.newServeKey();
+
+/** The code `key` serves, and the owner that shows the relay. Throws on an invalid key. */
+export const servedCode = (key: string): ServedCode => JSON.parse(wasm.servedCode(key));
+
 /** A relay text frame; throws unless it is a valid `ServerMessage`. */
 export const parseServerMessage = (text: string): ServerMessage =>
     JSON.parse(wasm.parseServerMessage(text));
@@ -54,13 +64,19 @@ const PAIRING_ERRORS: Record<PairingError, string> = {
     unexpected_signal: "Pairing failed: unexpected message from the other side.",
 };
 
-/** Rethrows the wasm's JSON `PairingError` with a message for the user. */
+/** A failed pairing, with a message for the user. */
+export class PairingFailure extends Error {
+    constructor(readonly code: PairingError) {
+        super(PAIRING_ERRORS[code]);
+    }
+}
+
+/** Rethrows the wasm's JSON `PairingError` as a {@link PairingFailure}. */
 function pairing<T>(call: () => T): T {
     try {
         return call();
     } catch (error) {
-        const code: PairingError = JSON.parse((error as Error).message);
-        throw new Error(PAIRING_ERRORS[code]);
+        throw new PairingFailure(JSON.parse((error as Error).message));
     }
 }
 

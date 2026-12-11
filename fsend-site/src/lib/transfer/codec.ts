@@ -25,7 +25,55 @@ export interface BlockCodec {
     hash(id: number, algorithm: Algorithm, bytes: Uint8Array): Promise<void>;
     /** The checksum of what file `id` was fed; its hasher starts over. */
     digest(id: number, algorithm: Algorithm): Promise<string>;
+    /** Whether it still takes requests. */
+    readonly alive: boolean;
     close(): void;
+}
+
+/** Encodes data stream blocks for any number of transfers at once. */
+export interface Encoders {
+    /** The block frame of `bytes`, which are handed over and unusable afterwards. */
+    encode(bytes: Uint8Array): Promise<Bytes>;
+    /** Fails every block still waiting. */
+    close(): void;
+}
+
+/**
+ * Up to `size` codecs, each started once a block needs it. A block goes to
+ * the least busy, and a codec whose worker died is replaced.
+ */
+export function createEncoders(size: number): Encoders {
+    const codecs: (Promise<BlockCodec> | undefined)[] = Array(size).fill(undefined);
+    const busy: number[] = Array(size).fill(0);
+    let closed = false;
+    return {
+        async encode(bytes) {
+            if (closed) throw new Error("The encoders were closed");
+            const slot = busy.indexOf(Math.min(...busy));
+            busy[slot]++;
+            // Shared from the first request on, so a codec starts only once.
+            const starting = (codecs[slot] ??= createCodec());
+            try {
+                const codec = await starting;
+                try {
+                    return await codec.encode(bytes);
+                } catch (err) {
+                    if (!codec.alive && codecs[slot] === starting) {
+                        codecs[slot] = undefined;
+                        codec.close();
+                    }
+                    throw err;
+                }
+            } finally {
+                busy[slot]--;
+            }
+        },
+        close() {
+            closed = true;
+            for (const codec of codecs) codec?.then((started) => started.close());
+            codecs.fill(undefined);
+        },
+    };
 }
 
 export type CodecRequest =
@@ -127,6 +175,7 @@ function inThread(): BlockCodec {
             run<{ digest: string }>({ id: ++id, type: "digest", file, algorithm }).then(
                 (r) => r.digest,
             ),
+        alive: true,
         close: () => {},
     };
 }
@@ -181,6 +230,9 @@ function inWorker(worker: Worker): BlockCodec {
             run<{ digest: string }>({ id: ++id, type: "digest", file, algorithm }, []).then(
                 (r) => r.digest,
             ),
+        get alive() {
+            return failed === undefined;
+        },
         close: () => {
             worker.terminate();
             fail(new Error("The transfer worker was closed"));

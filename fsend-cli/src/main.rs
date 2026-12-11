@@ -565,6 +565,8 @@ fn colorize_conn_type(kind: ConnectionKind) -> String {
 
 #[cfg(test)]
 mod tests {
+    use fsend_proto::relay::MAX_RECEIVERS;
+
     use super::*;
 
     #[test]
@@ -680,7 +682,7 @@ mod tests {
                 Err(e) => Err(e.kind()),
             }
         };
-        assert_eq!(parse(&[]), Ok((None, 16)));
+        assert_eq!(parse(&[]), Ok((None, MAX_RECEIVERS)));
         let key = "0123456789abcdefghijklmno";
         assert_eq!(
             parse(&["--key", key, "--max-receivers", "64"]),

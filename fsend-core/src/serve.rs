@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use fsend_proto::code::{Code, ServeKey};
 use fsend_proto::pairing::PairingError;
-use fsend_proto::relay::Error as RelayError;
+use fsend_proto::relay::{
+    DECIDE_TIMEOUT, Error as RelayError, FIRST_RETRY, LAST_RETRY, WRONG_CODES, WRONG_CODES_PER_SEC,
+};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use tokio::time::{Instant, sleep, sleep_until};
@@ -17,18 +19,6 @@ use crate::client::send_over;
 use crate::relay::{self, Serving};
 use crate::transfer::{Event, Outgoing, cancellable};
 use crate::{Client, Error, Timeout};
-
-/// For a receiver to answer each question before the data. Nobody is there
-/// to cancel one that never does.
-const DECIDE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-/// Wrong codes taken at once, then per second. The password is only ever
-/// guessed through its server.
-const WRONG_CODES: f64 = 10.0;
-const WRONG_CODES_PER_SEC: f64 = 1.0;
-/// Between attempts to serve again after losing the relay, doubling from the
-/// first to the last.
-const FIRST_RETRY: Duration = Duration::from_secs(1);
-const LAST_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy)]
 pub struct ServeOptions {
@@ -293,15 +283,16 @@ struct WrongCodes {
 impl WrongCodes {
     fn new() -> Self {
         Self {
-            allowance: WRONG_CODES,
+            allowance: f64::from(WRONG_CODES),
             refilled: Instant::now(),
         }
     }
 
     fn refill(&mut self) {
         let now = Instant::now();
-        let refilled = now.duration_since(self.refilled).as_secs_f64() * WRONG_CODES_PER_SEC;
-        self.allowance = (self.allowance + refilled).min(WRONG_CODES);
+        let elapsed = now.duration_since(self.refilled).as_secs_f64();
+        let refilled = elapsed * f64::from(WRONG_CODES_PER_SEC);
+        self.allowance = (self.allowance + refilled).min(f64::from(WRONG_CODES));
         self.refilled = now;
     }
 

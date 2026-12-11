@@ -37,13 +37,20 @@ export const protocolError = (detail: string): TransferFailure =>
         message: detail,
     });
 
+/** The other side chose to stop. */
+export class PeerCancelled extends TransferFailure {
+    constructor() {
+        super("The other side cancelled the transfer");
+    }
+}
+
 /** What a message means where the flow expects another one. */
 export function unexpected(message: PeerMessage): TransferFailure {
     switch (message.type) {
         case "error":
             return new TransferFailure(`The other side failed: ${message.message}`);
         case "cancel":
-            return new TransferFailure("The other side cancelled the transfer");
+            return new PeerCancelled();
         default:
             return protocolError(`unexpected ${message.type} message`);
     }

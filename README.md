@@ -67,6 +67,8 @@ cargo install fsend-cli
 
 Both tabs have to stay open during the transfer.
 
+With **Keep Serving**, the files stay available under one code for up to 72 hours, and any number of people can download them, up to 64 at once. The page shows a key to serve under the same code again later.
+
 ### CLI
 
 #### Sending files
@@ -91,6 +93,35 @@ $ fsend receive K7Q29XMV4P
 ```
 
 The offer is shown before the two sides connect, so declining it shares no IP addresses.
+
+#### Serving files
+```bash
+$ fsend serve <file_path>
+Serving 1 entry (2.86 MiB).
+
+Code: LOFZSWOVCV4MWYDWCCOB83B3
+
+On the other peer, run:
+
+  fsend receive LOFZSWOVCV4MWYDWCCOB83B3
+
+or open in a browser:
+
+  https://fsend.sh/receive#LOFZSWOVCV4MWYDWCCOB83B3
+
+Anyone with the code can download the files and learns your IP address.
+To serve under this code again later, run with:
+
+  --key 7QDCESBOQI8XRAICMHCI47R90
+
+Press Ctrl+C to stop serving.
+
+Uploading 12.40 MiB/s | 3 receiving | 7 done | 8.42 GiB sent | 71h 12m left
+```
+
+Serving keeps the files available under one code for up to 72 hours, and every receiver gets a transfer of its own. Receivers use the code like any other. `--max-receivers` (at most and by default 64) sets how many are served at once; more are turned away until one is done. The last line keeps itself up to date.
+
+Run `fsend serve --key <key> <file_path>` to serve under the same code again. Only whoever has the key can serve under its code. Anyone with the code can download the files and sees your IP address.
 
 #### Config file
 

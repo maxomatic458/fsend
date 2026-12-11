@@ -10,7 +10,7 @@ import {
 import { createFolderSink, createZipSink } from "../lib/transfer/sinks";
 import { createTransferRun, stepOf } from "./createTransferRun";
 import type { TransferEvent } from "../lib/transfer/events";
-import { CODE_LENGTH, type ConflictPolicy, type Offer } from "../lib/proto";
+import { CODE_LENGTH, SERVED_CODE_LENGTH, type ConflictPolicy, type Offer } from "../lib/proto";
 
 type ReceiveState = "input" | "connecting" | "offered" | "transferring" | "completed" | "error";
 
@@ -90,7 +90,7 @@ export function createReceiveSession() {
 
     /// Writing to a folder needs one before it can start.
     const isReady = () =>
-        code().length === CODE_LENGTH &&
+        [CODE_LENGTH, SERVED_CODE_LENGTH].includes(code().length) &&
         (mode() === "zip" || (kind() === "picked" ? folder() !== null : storage() !== null));
 
     const start = () => {

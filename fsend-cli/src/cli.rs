@@ -59,7 +59,7 @@ pub enum Mode {
         /// Receivers served at once, up to 64. More are turned away until one is done.
         #[clap(
             long,
-            default_value_t = 16,
+            default_value_t = MAX_RECEIVERS,
             value_parser = RangedU64ValueParser::<usize>::new().range(1..=MAX_RECEIVERS as u64)
         )]
         max_receivers: usize,

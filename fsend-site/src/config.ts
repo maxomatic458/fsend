@@ -13,3 +13,5 @@ export const MAX_MESSAGE_BYTES = 16 * 1024;
 export const MAX_DATA_MESSAGE_BYTES = 256 * 1024;
 export const MAX_BUFFERED_BYTES = 1_048_576;
 export const CONCURRENT_FILES = 8;
+/// Workers encoding the blocks of a serve, shared by its transfers.
+export const MAX_ENCODERS = 8;

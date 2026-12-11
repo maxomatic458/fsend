@@ -2,7 +2,13 @@
 
 export const RELAY_VERSION = 2;
 export const CODE_LENGTH = 10;
-export const NAMEPLATE_LENGTH = 4;
+export const SERVED_CODE_LENGTH = 24;
+export const MAX_RECEIVERS = 64;
+export const DECIDE_TIMEOUT_MS = 900000;
+export const WRONG_CODES = 10;
+export const WRONG_CODES_PER_SEC = 1;
+export const FIRST_RETRY_MS = 1000;
+export const LAST_RETRY_MS = 30000;
 export const WINDOW = 16777216;
 export const MIN_WINDOW = 65536;
 export const ACK_STEP = 4194304;
@@ -46,6 +52,8 @@ node_id: string, addrs: Array<string>, relays: Array<string>, };
 export type PairingError = "wrong_code" | "invalid_pake" | "tampered" | "malformed" | "too_large" | "unexpected_signal";
 
 export type ParsedCode = { code: string, } | { error: CodeError, message: string, };
+
+export type ServedCode = { key: string, code: string, owner: Owner, };
 
 export type CodeError = { "type": "empty" } | { "type": "wrong_length", "value": number } | { "type": "invalid_char", "value": string };
 

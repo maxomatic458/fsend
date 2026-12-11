@@ -1,7 +1,9 @@
 export { runSend } from "../src/lib/transfer/send";
+export { runServe } from "../src/lib/transfer/serve";
+export { ServeStatus } from "../src/lib/transfer/serveStatus";
 export { runReceive } from "../src/lib/transfer/receive";
 export { createFolderSink, createZipSink } from "../src/lib/transfer/sinks";
-export { codecState, serve } from "../src/lib/transfer/codec";
+export { codecState, createEncoders, serve } from "../src/lib/transfer/codec";
 export { BrowserStorage } from "../src/lib/files/storage";
 export { zipBlob } from "../src/lib/files/zip";
 export { watchDisconnect } from "../src/lib/transport/webrtc";
@@ -30,6 +32,12 @@ export {
     planReceive,
     Progress,
     validateOffer,
+    newServeKey,
+    servedCode,
+    MAX_RECEIVERS,
+    WRONG_CODES,
+    WRONG_CODES_PER_SEC,
 } from "../src/lib/proto";
 export { buildOffer, byName, presentBytes } from "../src/lib/files/tree";
 export { formatBytes, formatTime } from "../src/lib/format";
+export { codeOf } from "../src/lib/links";

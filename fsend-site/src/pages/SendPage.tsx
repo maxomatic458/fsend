@@ -3,7 +3,8 @@ import { useNavigate } from "@solidjs/router";
 import { Title, Meta, Link } from "@solidjs/meta";
 import { FiSend } from "solid-icons/fi";
 import { SITE_URL } from "../lib/links";
-import { ALGORITHM_NAMES } from "../lib/proto";
+import { ALGORITHM_NAMES, MAX_RECEIVERS } from "../lib/proto";
+import { formatBytes, plural } from "../lib/format";
 import { pickFiles, pickDirectory, handleDrop } from "../lib/files/source";
 import { takePendingDrop } from "../lib/pendingDrop";
 import { createSendSession } from "../primitives/createSendSession";
@@ -14,6 +15,7 @@ import { TransferHeader } from "../components/TransferHeader";
 import { Logo } from "../components/Logo";
 import { FileList } from "../components/FileList";
 import { ShareCode } from "../components/ShareCode";
+import { ServePanel } from "../components/ServePanel";
 import { TransferProgress } from "../components/TransferProgress";
 import { ErrorCard } from "../components/ErrorCard";
 import { Button } from "../components/Button";
@@ -145,6 +147,33 @@ export function SendPage() {
                                     file. This may take some time for larger files.
                                 </span>
                             </label>
+                            <label class="w-full max-w-[620px] flex items-start gap-2.5 text-sm text-ink-dim cursor-pointer">
+                                <input
+                                    type="checkbox"
+                                    checked={send.serve()}
+                                    onChange={(e) => send.setServe(e.currentTarget.checked)}
+                                    class="mt-0.5 w-4 h-4 shrink-0 accent-accent cursor-pointer"
+                                />
+                                <span>
+                                    <span class="font-semibold text-ink">Keep Serving</span> - Keep
+                                    the files available under one code for up to 72 hours, so anyone
+                                    with it can download them, up to {MAX_RECEIVERS} at once. They
+                                    also see your IP address. This tab has to stay open while
+                                    serving.
+                                </span>
+                            </label>
+                            <Show when={send.serve()}>
+                                <input
+                                    type="text"
+                                    spellcheck={false}
+                                    autocapitalize="characters"
+                                    aria-label="Serve Key"
+                                    placeholder="Key of an earlier serve, to use its code again (optional)"
+                                    value={send.key()}
+                                    onInput={(e) => send.setKey(e.currentTarget.value)}
+                                    class="w-full max-w-[620px] px-4 py-3 border border-line rounded-lg bg-surface-2 font-mono text-[13.5px] text-ink placeholder:text-ink-faint placeholder:font-sans"
+                                />
+                            </Show>
                             <Button
                                 tone="accent"
                                 size="lg"
@@ -153,7 +182,7 @@ export function SendPage() {
                             >
                                 <span class="flex items-center justify-center gap-2">
                                     <FiSend class="w-5 h-5" />
-                                    Generate Share Code
+                                    {send.serve() ? "Start Serving" : "Generate Share Code"}
                                 </span>
                             </Button>
                         </Show>
@@ -177,6 +206,31 @@ export function SendPage() {
                         expiresAtMs={send.expiresAtMs()}
                         onCancel={send.cancel}
                     />
+                </Show>
+
+                <Show when={send.state() === "serving"}>
+                    <ServePanel
+                        code={send.shareCode()}
+                        serveKey={send.servedKey()}
+                        status={send.status()}
+                        onStop={send.stop}
+                    />
+                </Show>
+
+                <Show when={send.state() === "served"}>
+                    <div class="text-center flex flex-col items-center gap-3 pt-6">
+                        <p class="text-ok font-semibold text-lg">Serving Ended</p>
+                        <p class="text-sm text-ink-dim max-w-[520px]">
+                            The time is up.{" "}
+                            {plural(send.status()?.done ?? 0, "receiver", "receivers")} got the
+                            files, {formatBytes(send.status()?.sent ?? 0)} sent. To serve under the
+                            same code again, use the key{" "}
+                            <span class="font-mono text-ink">{send.servedKey()}</span>.
+                        </p>
+                        <Button tone="accent" onClick={goBack}>
+                            Back to Home
+                        </Button>
+                    </div>
                 </Show>
 
                 <Show when={send.state() === "handshaking"}>

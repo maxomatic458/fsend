@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::code::{Nameplate, Owner};
@@ -12,6 +14,17 @@ pub const MAX_FRAME_BYTES: usize = 32 * 1024;
 pub const MAX_SIGNAL_BYTES: usize = limits::MAX_FRAME_BYTES + 64 * 1024;
 /// Receivers the relay pairs with a served code at once.
 pub const MAX_RECEIVERS: usize = 64;
+/// For a receiver of a served code to answer each question before the data.
+/// Nobody is there to cancel one that never does.
+pub const DECIDE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Wrong codes a server takes at once, then per second. The password is only
+/// ever guessed through its server.
+pub const WRONG_CODES: u32 = 10;
+pub const WRONG_CODES_PER_SEC: u32 = 1;
+/// Between attempts to serve again after losing the relay, doubling from the
+/// first to the last.
+pub const FIRST_RETRY: Duration = Duration::from_secs(1);
+pub const LAST_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

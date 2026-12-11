@@ -2,11 +2,12 @@ import { readFileSync } from "node:fs";
 import { installWebRtc, resetWebRtc } from "./webrtc.mjs";
 import { installRelay, resetRelay } from "./relay.mjs";
 import { installDom, resetDom, getBeacons, getDownloads } from "./dom.mjs";
-import { installWorker } from "./worker.mjs";
+import { installWorker, workers } from "./worker.mjs";
 import { MemoryDirectoryHandle } from "./fs-access.mjs";
 import { unzip } from "./zip.mjs";
 
-export { MemoryDirectoryHandle, getBeacons, getDownloads, unzip };
+export { MemoryDirectoryHandle, getBeacons, getDownloads, unzip, workers };
+export { dropServer, servedNameplate, setServeSecs } from "./relay.mjs";
 
 // The app loads its wasm with fetch(); hand it the bytes up front instead.
 const { initSync } = await import("../.build/app.mjs");
@@ -31,6 +32,7 @@ export function resetBrowserEnv() {
     resetRelay();
     resetDom();
     peerConnections.length = 0;
+    workers.length = 0;
 }
 
 /** Deterministic pseudo-random bytes, so failures are reproducible. */

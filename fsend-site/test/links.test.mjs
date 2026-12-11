@@ -12,7 +12,7 @@ import {
     inRoot,
 } from "./harness/index.mjs";
 
-const { createReceiveSession, createRoot, runSend } = await import("./.build/app.mjs");
+const { codeOf, createReceiveSession, createRoot, runSend } = await import("./.build/app.mjs");
 
 beforeEach(() => installBrowserEnv({ latencyMs: 0 }));
 afterEach(() => resetBrowserEnv());
@@ -117,4 +117,12 @@ describe("share links on an open receive page", () => {
             assert.equal(session.error(), "");
         });
     });
+});
+
+test("a pasted share link gives its code, anything else stays as it is", () => {
+    const served = "0N1CY4G0NGX5ZPW2QQG9RTU6";
+    assert.equal(codeOf("https://fsend.sh/receive#K7Q29XMV4P"), "K7Q29XMV4P");
+    assert.equal(codeOf(` http://localhost:3000/receive#${served}\n`), served);
+    assert.equal(codeOf("K7Q29XMV4P"), "K7Q29XMV4P");
+    assert.equal(codeOf("k7q2"), "k7q2");
 });

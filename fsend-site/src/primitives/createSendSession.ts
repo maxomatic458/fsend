@@ -1,12 +1,40 @@
-import { createMemo, createSignal } from "solid-js";
+import { createMemo, createSignal, onCleanup } from "solid-js";
 import { runSend } from "../lib/transfer/send";
+import { runServe } from "../lib/transfer/serve";
+import { ServeStatus } from "../lib/transfer/serveStatus";
 import { buildOffer, offerSize } from "../lib/files/tree";
 import { createTransferRun, stepOf } from "./createTransferRun";
 import type { SelectedEntry } from "../lib/types";
-import type { Algorithm } from "../lib/proto";
+import { MAX_RECEIVERS, type Algorithm } from "../lib/proto";
 
 /// How the files are checksummed, if the user asks for checksums.
 const ALGORITHM: Algorithm = "sha256";
+/// How often a serve's numbers are brought up to date.
+const STATUS_REFRESH_MS = 1_000;
+
+/** What a serve shows. */
+export interface ServeSnapshot {
+    /** Bytes per second, over the last few seconds. */
+    rate: number;
+    leftMs: number;
+    sent: number;
+    receiving: number;
+    done: number;
+    failed: number;
+    turnedAway: number;
+    reconnecting: boolean;
+}
+
+const snapshot = (status: ServeStatus): ServeSnapshot => ({
+    rate: status.rate(),
+    leftMs: status.left() ?? 0,
+    sent: status.sent,
+    receiving: status.receiving,
+    done: status.done,
+    failed: status.failed,
+    turnedAway: status.turnedAway,
+    reconnecting: status.reconnecting,
+});
 
 export interface SelectedItem {
     entry: SelectedEntry;
@@ -25,6 +53,9 @@ type SendState =
     | "waitingAccept"
     | "transferring"
     | "completed"
+    | "serving"
+    /// The time to serve is up.
+    | "served"
     | "error";
 
 export function createSendSession() {
@@ -38,6 +69,16 @@ export function createSendSession() {
     const [checksums, setChecksums] = createSignal(false);
     /// 0-100 while the files are read for their checksums.
     const [hashed, setHashed] = createSignal(0);
+    /// Whether the files are served under one code to any number of receivers.
+    const [serve, setServe] = createSignal(false);
+    /// Of an earlier serve, to serve under its code again.
+    const [key, setKey] = createSignal("");
+    /// The key of the running serve.
+    const [servedKey, setServedKey] = createSignal("");
+    const [status, setStatus] = createSignal<ServeSnapshot | null>(null);
+    let ticker: ReturnType<typeof setInterval> | undefined;
+    const stopTicking = () => clearInterval(ticker);
+    onCleanup(stopTicking);
 
     const entries = createMemo(() => items().map((item) => item.entry));
     const selectionSizeBytes = createMemo(() =>
@@ -81,6 +122,10 @@ export function createSendSession() {
         const signal = run.beginAttempt();
         const current = ++attempt;
         setState("connecting");
+        if (serve()) {
+            startServing(signal, current);
+            return;
+        }
 
         runSend(
             entries(),
@@ -128,9 +173,52 @@ export function createSendSession() {
         );
     };
 
+    const startServing = (signal: AbortSignal, current: number) => {
+        const served = new ServeStatus();
+        const refresh = () => setStatus(snapshot(served));
+        runServe(
+            entries(),
+            (event) => {
+                if (current !== attempt) return;
+                served.record(event);
+                switch (event.type) {
+                    case "hashing":
+                        setHashed(event.total > 0 ? (event.done / event.total) * 100 : 100);
+                        setState(event.done < event.total ? "hashing" : "connecting");
+                        break;
+                    case "serving":
+                        setShareCode(event.code);
+                        setServedKey(event.key);
+                        setState("serving");
+                        refresh();
+                        ticker = setInterval(refresh, STATUS_REFRESH_MS);
+                        break;
+                    case "ended":
+                        stopTicking();
+                        refresh();
+                        setState("served");
+                        break;
+                    case "error":
+                        stopTicking();
+                        run.setError(event.message);
+                        setState("error");
+                        break;
+                }
+            },
+            signal,
+            {
+                maxReceivers: MAX_RECEIVERS,
+                checksums: checksums() ? ALGORITHM : undefined,
+                key: key().trim() || undefined,
+            },
+        );
+    };
+
     /// Back to the selection, which is kept.
     const reset = () => {
         attempt++;
+        stopTicking();
+        setStatus(null);
         setState("selecting");
         setShareCode("");
         run.setError("");
@@ -141,7 +229,7 @@ export function createSendSession() {
         error: run.error,
         connection: run.connection,
         progress: run.progress,
-        isTransferring: () => state() === "transferring",
+        isTransferring: () => state() === "transferring" || state() === "serving",
         /** Which of Choose / Share Code / Transfer is in progress. */
         step: () => stepOf(state(), "selecting"),
         entries,
@@ -151,6 +239,12 @@ export function createSendSession() {
         checksums,
         setChecksums,
         hashed,
+        serve,
+        setServe,
+        key,
+        setKey,
+        servedKey,
+        status,
         items,
         selectionSizeBytes,
         add,
@@ -161,6 +255,11 @@ export function createSendSession() {
             run.abort();
             reset();
             setItems([]);
+        },
+        /// Stops serving, back to the selection.
+        stop: () => {
+            run.abort();
+            reset();
         },
         reset,
     };

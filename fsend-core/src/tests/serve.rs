@@ -220,7 +220,7 @@ async fn a_flood_of_wrong_codes_turns_receivers_away_for_a_while() {
         let turned_away = loop {
             let result = receive(&host, &guess, &fixture.out("guess")).await;
             let guessed = matches!(result, Err(Error::Pairing(PairingError::WrongCode)));
-            if !guessed || wrong == 2 * WRONG_CODES as usize {
+            if !guessed || wrong == 2 * WRONG_CODES {
                 break result;
             }
             wrong += 1;
@@ -236,14 +236,15 @@ async fn a_flood_of_wrong_codes_turns_receivers_away_for_a_while() {
             "{turned_away:?}"
         );
         // Enough time for the next try.
-        tokio::time::sleep(Duration::from_secs_f64(1.5 / WRONG_CODES_PER_SEC)).await;
+        let refill = Duration::from_secs(1) / WRONG_CODES_PER_SEC;
+        tokio::time::sleep(refill * 3 / 2).await;
         (wrong, receive(&host, &code, &fixture.out("later")).await)
     })
     .await;
 
     assert!(matches!(served, Err(Error::Cancelled)), "{served:?}");
     // A burst gets through, and little more while it refills.
-    assert!((WRONG_CODES as usize..2 * WRONG_CODES as usize).contains(&wrong));
+    assert!((WRONG_CODES..2 * WRONG_CODES).contains(&wrong));
     later.unwrap();
     assert!(fixture.received(&fixture.out("later")));
     let lines = fixture.log.lines();
@@ -451,7 +452,7 @@ async fn a_file_that_changed_ends_serving() {
 #[tokio::test(start_paused = true)]
 async fn wrong_codes_pass_in_a_burst_then_one_a_second() {
     let mut wrong = WrongCodes::new();
-    for _ in 0..10 {
+    for _ in 0..WRONG_CODES {
         assert!(wrong.allow());
         wrong.count();
     }

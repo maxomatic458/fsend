@@ -1,9 +1,9 @@
 import { RELAY_URL } from "../../config";
 import {
-    NAMEPLATE_LENGTH,
     Pake,
     RELAY_VERSION,
     Role,
+    nameplateOf,
     newCode,
     parseServerMessage,
     validateOffer,
@@ -25,6 +25,16 @@ type Reply = Exclude<ServerMessage, { type: "error" }>;
 
 /** The receiver's answer to the offer. */
 export type Answer = Extract<Sealed, { type: "accept" | "reject" }>;
+
+/** A relay error, or without a `code` an unreachable or lost relay. */
+export class RelayFailure extends Error {
+    constructor(
+        readonly code?: RelayError,
+        message = code ? describe(code) : "Lost the connection to the relay.",
+    ) {
+        super(message);
+    }
+}
 
 /** A WebSocket to the relay; pair it first, then swap connection info. */
 export class Relay {
@@ -55,10 +65,18 @@ export class Relay {
         abort.throwIfAborted();
         const ws = new WebSocket(RELAY_URL);
         ws.binaryType = "arraybuffer";
-        abort.addEventListener("abort", () => ws.close());
+        const close = () => ws.close();
+        abort.addEventListener("abort", close, { once: true });
         return new Promise((resolve, reject) => {
-            ws.onopen = () => resolve(new Relay(ws));
-            ws.onclose = () => reject(new Error("Could not reach the relay"));
+            ws.onopen = () => {
+                const relay = new Relay(ws);
+                relay.whenClosed.then(() => abort.removeEventListener("abort", close));
+                resolve(relay);
+            };
+            ws.onclose = () => {
+                abort.removeEventListener("abort", close);
+                reject(new RelayFailure(undefined, "Could not reach the relay."));
+            };
         });
     }
 
@@ -76,6 +94,35 @@ export class Relay {
         const code = newCode(nameplate);
         if (!code) throw pairingError("the relay assigned an invalid nameplate");
         onCode(code, expires_in);
+        await this.offer(code, plaintext);
+    }
+
+    /** Serves `code`, which `owner` shows the relay is ours. Returns for how many seconds. */
+    async serve(code: string, owner: string): Promise<number> {
+        this.send({ type: "serve", version: RELAY_VERSION, transports: TRANSPORTS, owner });
+        const { nameplate, expires_in } = await this.expect("serving");
+        if (nameplate !== nameplateOf(code)) throw pairingError("the relay serves another code");
+        return expires_in;
+    }
+
+    /** Serving: the id of the next receiver that joins. */
+    async incoming(): Promise<string> {
+        return (await this.expect("incoming")).id;
+    }
+
+    /** Serving: turns the receiver `id` away. */
+    decline(id: string): void {
+        this.send({ type: "decline", id });
+    }
+
+    /** Pairs with the receiver `id` of the served `code` and offers it `plaintext`. */
+    async attach(code: string, id: string, plaintext: Uint8Array): Promise<void> {
+        this.send({ type: "attach", version: RELAY_VERSION, nameplate: nameplateOf(code), id });
+        await this.offer(code, plaintext);
+    }
+
+    /** Once paired, proves `code` and offers `plaintext`, from `encodeOffer`. */
+    private async offer(code: string, plaintext: Uint8Array): Promise<void> {
         await this.expect("paired");
         await this.handshake(code, Role.Sender);
         this.sendFrames(this.paired().sealPlaintext(plaintext));
@@ -86,7 +133,7 @@ export class Relay {
         this.send({
             type: "join",
             version: RELAY_VERSION,
-            nameplate: code.slice(0, NAMEPLATE_LENGTH),
+            nameplate: nameplateOf(code),
             transports: TRANSPORTS,
         });
         this.statsToken = (await this.expect("paired")).stats_token;
@@ -203,12 +250,12 @@ export class Relay {
             const frame = this.frames.shift();
             if (frame instanceof Uint8Array) return frame;
             if (frame === undefined) {
-                if (this.closed) throw new Error("Lost the connection to the relay.");
+                if (this.closed) throw new RelayFailure();
                 await new Promise<void>((resolve) => (this.wake = resolve));
                 continue;
             }
             const message = parse(frame);
-            if (message.type === "error") throw new Error(describe(message.code));
+            if (message.type === "error") throw new RelayFailure(message.code);
             return message;
         }
     }
