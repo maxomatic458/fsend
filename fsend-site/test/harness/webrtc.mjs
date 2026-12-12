@@ -2,7 +2,13 @@
  * How peers get on: "connect", "fail" as when ICE finds no route between
  * them, or "stall", neither connecting nor failing.
  */
+/** How peers get on: "connect", "fail", "stall", or "turn" when only TURN gets through. */
 export const ice = { outcome: "connect" };
+
+const hasTurn = (pc) =>
+    (pc.config.iceServers ?? []).some((server) =>
+        [server.urls].flat().some((url) => url.startsWith("turn")),
+    );
 
 /** What `sctp.maxMessageSize` reports once connected; a test may lower it. */
 export const sctpLimits = { maxMessageSize: 256 * 1024 };
@@ -162,7 +168,8 @@ export class FakePeerConnection extends FakeEventTarget {
         this._remote = offerer;
         offerer._remote = this;
         if (ice.outcome === "stall") return;
-        if (ice.outcome === "fail") {
+        const relayed = ice.outcome === "turn";
+        if (ice.outcome === "fail" || (relayed && !hasTurn(offerer) && !hasTurn(this))) {
             setTimeout(() => {
                 for (const pc of [offerer, this]) {
                     pc.connectionState = "failed";
@@ -172,6 +179,7 @@ export class FakePeerConnection extends FakeEventTarget {
             return;
         }
 
+        offerer._relayed = this._relayed = relayed;
         for (const [label, ch] of offerer._channels) {
             const mirror = new FakeDataChannel(label, this._latency, this._instantDrain);
             mirror._peer = ch;
@@ -201,7 +209,7 @@ export class FakePeerConnection extends FakeEventTarget {
     }
 
     async getStats() {
-        // Enough for getConnectionType() to report a direct connection.
+        // Enough for getConnectionType() to report the connection's route.
         const stats = new Map();
         stats.set("pair", {
             type: "candidate-pair",
@@ -209,7 +217,8 @@ export class FakePeerConnection extends FakeEventTarget {
             localCandidateId: "local",
             remoteCandidateId: "remote",
         });
-        stats.set("local", { type: "local-candidate", candidateType: "host" });
+        const candidateType = this._relayed ? "relay" : "host";
+        stats.set("local", { type: "local-candidate", candidateType });
         stats.set("remote", { type: "remote-candidate", candidateType: "host" });
         return stats;
     }

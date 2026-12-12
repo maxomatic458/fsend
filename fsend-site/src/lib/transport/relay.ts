@@ -11,6 +11,7 @@ import {
     type Channel,
     type ClientMessage,
     type ConnectionInfo,
+    type IceServer,
     type Offer,
     type RelayError,
     type Sealed,
@@ -44,6 +45,8 @@ export class Relay {
     private channel: Channel | null = null;
     /** Receiver: the token for its stats report, if the server keeps stats. */
     statsToken: string | undefined;
+    /** TURN servers the relay handed out, to fall back on. */
+    iceServers: IceServer[] = [];
     private onClose: () => void = () => {};
     private whenClosed = new Promise<void>((resolve) => (this.onClose = resolve));
 
@@ -123,7 +126,7 @@ export class Relay {
 
     /** Once paired, proves `code` and offers `plaintext`, from `encodeOffer`. */
     private async offer(code: string, plaintext: Uint8Array): Promise<void> {
-        await this.expect("paired");
+        this.iceServers = (await this.expect("paired")).ice_servers ?? [];
         await this.handshake(code, Role.Sender);
         this.sendFrames(this.paired().sealPlaintext(plaintext));
     }
@@ -136,7 +139,9 @@ export class Relay {
             nameplate: nameplateOf(code),
             transports: TRANSPORTS,
         });
-        this.statsToken = (await this.expect("paired")).stats_token;
+        const paired = await this.expect("paired");
+        this.statsToken = paired.stats_token;
+        this.iceServers = paired.ice_servers ?? [];
         await this.handshake(code, Role.Receiver);
         const message = await this.sealed();
         if (message.type !== "offer") throw pairingError("expected an offer");

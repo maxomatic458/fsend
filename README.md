@@ -6,7 +6,7 @@
 fsend is a peer-to-peer file transfer webapp and CLI tool.
 
 > [!NOTE]
-> `fsend-site` (the webapp) uses WebRTC for the connection, without a fallback relay. So depending on your network/browser, it may not work. `fsend-cli` makes use of [iroh](https://github.com/n0-computer/iroh) which provides a fallback relay by default.
+> `fsend-site` (the webapp) uses WebRTC for the connection. When no direct connection can be made, it falls back to a [Cloudflare TURN](https://developers.cloudflare.com/realtime/turn/) relay, which only forwards encrypted data, while the monthly allowance for it lasts. `fsend-cli` makes use of [iroh](https://github.com/n0-computer/iroh), which provides a fallback relay by default.
 
 ## Features
 - **P2P File Transfer**: Directly send files between devices. The relay server only introduces the two peers - file data never passes through it.

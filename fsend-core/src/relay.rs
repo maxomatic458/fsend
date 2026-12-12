@@ -3,7 +3,7 @@ use std::time::Duration;
 use fsend_proto::code::{Code, ServeKey};
 use fsend_proto::pairing::{Channel, ConnectionInfo, PairingError, Pake, Role, Sealed, Signal};
 use fsend_proto::peer::{Offer, offer};
-use fsend_proto::relay::{ClientMessage, PATH, ServerMessage, Transport, VERSION};
+use fsend_proto::relay::{ClientMessage, IceServer, PATH, ServerMessage, Transport, VERSION};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -39,6 +39,15 @@ pub struct Relay {
     pub transport: Transport,
     /// Receiver: the token for reporting stats to the server.
     pub stats_token: Option<String>,
+    /// TURN servers the relay handed out for a WebRTC connection.
+    pub ice_servers: Vec<IceServer>,
+}
+
+/// What the relay tells both sides once the receiver joined.
+struct Paired {
+    transport: Transport,
+    stats_token: Option<String>,
+    ice_servers: Vec<IceServer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,8 +94,8 @@ async fn offer(
     outgoing: &Outgoing,
     wait: Duration,
 ) -> Result<Relay, Error> {
-    let (transport, _) = recv_paired(&mut ws, wait).await?;
-    let mut relay = handshake(ws, code, Role::Sender, transport, app).await?;
+    let paired = recv_paired(&mut ws, wait).await?;
+    let mut relay = handshake(ws, code, Role::Sender, paired, app).await?;
     let frames = relay.channel.seal_plaintext(&outgoing.encoded);
     relay.send_frames(frames).await?;
     Ok(relay)
@@ -182,9 +191,8 @@ pub async fn pair_as_receiver(
         },
     )
     .await?;
-    let (transport, stats_token) = recv_paired(&mut ws, CONNECT_TIMEOUT).await?;
-    let mut relay = handshake(ws, code, Role::Receiver, transport, app).await?;
-    relay.stats_token = stats_token;
+    let paired = recv_paired(&mut ws, CONNECT_TIMEOUT).await?;
+    let mut relay = handshake(ws, code, Role::Receiver, paired, app).await?;
     let Sealed::Offer(offer) = relay.recv_sealed(PEER_TIMEOUT).await? else {
         return Err(protocol("expected an offer"));
     };
@@ -197,7 +205,7 @@ async fn handshake(
     mut ws: WsStream,
     code: &Code,
     role: Role,
-    transport: Transport,
+    paired: Paired,
     app: &str,
 ) -> Result<Relay, Error> {
     let (pake, message) = Pake::start(code);
@@ -207,11 +215,17 @@ async fn handshake(
         return Err(PairingError::UnexpectedSignal.into());
     };
     let channel = pake.finish(&peer_message, role)?;
+    let Paired {
+        transport,
+        stats_token,
+        ice_servers,
+    } = paired;
     let mut relay = Relay {
         ws,
         channel,
         transport,
-        stats_token: None,
+        stats_token,
+        ice_servers,
     };
 
     relay
@@ -349,16 +363,17 @@ async fn recv_message(ws: &mut WsStream, wait: Duration) -> Result<ServerMessage
     }
 }
 
-/// The transport, and the receiver's stats token.
-async fn recv_paired(
-    ws: &mut WsStream,
-    wait: Duration,
-) -> Result<(Transport, Option<String>), Error> {
+async fn recv_paired(ws: &mut WsStream, wait: Duration) -> Result<Paired, Error> {
     match recv_message(ws, wait).await? {
         ServerMessage::Paired {
             transport,
             stats_token,
-        } => Ok((transport, stats_token)),
+            ice_servers,
+        } => Ok(Paired {
+            transport,
+            stats_token,
+            ice_servers,
+        }),
         _ => Err(protocol("expected paired")),
     }
 }

@@ -35,7 +35,13 @@ expires_in: number, } | { "type": "incoming", id: string, } | { "type": "paired"
 /**
  * The receiver's one-time token for its stats report, if the server keeps stats.
  */
-stats_token?: string, } | { "type": "error", code: RelayError, };
+stats_token?: string, 
+/**
+ * For a WebRTC connection, TURN servers to fall back on, if the server hands them out.
+ */
+ice_servers?: Array<IceServer>, } | { "type": "error", code: RelayError, };
+
+export type IceServer = { urls: Array<string>, username?: string, credential?: string, };
 
 export type RelayError = "version" | "not_found" | "expired" | "no_common_transport" | "peer_left" | "busy" | "not_serving" | "sender_busy" | "replaced" | "protocol";
 

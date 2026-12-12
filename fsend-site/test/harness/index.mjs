@@ -7,7 +7,7 @@ import { MemoryDirectoryHandle } from "./fs-access.mjs";
 import { unzip } from "./zip.mjs";
 
 export { MemoryDirectoryHandle, getBeacons, getDownloads, unzip, workers };
-export { dropServer, servedNameplate, setServeSecs } from "./relay.mjs";
+export { dropServer, servedNameplate, setIceServers, setServeSecs } from "./relay.mjs";
 
 // The app loads its wasm with fetch(); hand it the bytes up front instead.
 const { initSync } = await import("../.build/app.mjs");

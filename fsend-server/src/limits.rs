@@ -41,6 +41,12 @@ pub(crate) struct Connected {
     ip: IpAddr,
 }
 
+impl Connected {
+    pub(crate) fn ip(&self) -> IpAddr {
+        self.ip
+    }
+}
+
 impl Drop for Connected {
     fn drop(&mut self) {
         let per_minute = self.limits.sessions_per_minute;

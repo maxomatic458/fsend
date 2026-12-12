@@ -120,7 +120,7 @@ export async function attachSenderSession(
 async function connectSender(relay: Relay, abort: AbortSignal, hooks: ConnectHooks): Promise<Link> {
     hooks.onOffered();
     // Ready to connect once accepted. None of it reaches the receiver before.
-    const offerer = createOfferer();
+    const offerer = createOfferer(relay.iceServers);
     let prepared;
     try {
         const answer = await relay.answer();
@@ -167,7 +167,7 @@ export async function pairReceiver(
 export async function connectReceiver(relay: Relay, abort: AbortSignal): Promise<Link> {
     try {
         relay.accept();
-        const answerer = await createAnswerer(sdpOf(await relay.connection()));
+        const answerer = await createAnswerer(sdpOf(await relay.connection()), relay.iceServers);
         const { pc } = answerer;
         return await settingUp(pc, abort, async () => {
             relay.sendConnection(webRtcInfo(answerer.answerSdp));

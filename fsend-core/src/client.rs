@@ -17,7 +17,7 @@ use crate::Error;
 use crate::iroh::IrohTransfer;
 use crate::relay::{self, Answer, Relay, endpoint};
 use crate::transfer::{self, ConnectionKind, Event, Outgoing, Transport, cancellable};
-use crate::webrtc::WebRtcTransfer;
+use crate::webrtc::{WebRtcConfig, WebRtcTransfer};
 
 /// For iroh to find a direct path before the connection kind is reported.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -198,7 +198,9 @@ async fn connect_as_sender(relay: &mut Relay) -> Result<Box<dyn Transport>, Erro
             Ok(Box::new(IrohTransfer::accept(endpoint, &peer).await?))
         }
         Kind::Webrtc => {
-            let (mut webrtc, sdp) = once_accepted(relay, WebRtcTransfer::create_offerer()).await?;
+            let config = webrtc_config(relay);
+            let offerer = WebRtcTransfer::create_offerer_with(&config);
+            let (mut webrtc, sdp) = once_accepted(relay, offerer).await?;
             relay
                 .send_connection(ConnectionInfo::WebRtc { sdp })
                 .await?;
@@ -245,14 +247,23 @@ async fn connect_as_receiver(relay: &mut Relay) -> Result<Box<dyn Transport>, Er
             Ok(Box::new(IrohTransfer::connect(endpoint, &peer).await?))
         }
         Kind::Webrtc => {
+            let config = webrtc_config(relay);
             let (mut webrtc, sdp) =
-                WebRtcTransfer::create_answerer(&peer_sdp(relay).await?).await?;
+                WebRtcTransfer::create_answerer_with(&peer_sdp(relay).await?, &config).await?;
             relay
                 .send_connection(ConnectionInfo::WebRtc { sdp })
                 .await?;
             webrtc.wait_connected().await?;
             Ok(Box::new(webrtc))
         }
+    }
+}
+
+/// With the TURN servers the relay handed out.
+fn webrtc_config(relay: &Relay) -> WebRtcConfig {
+    WebRtcConfig {
+        turn_servers: relay.ice_servers.clone(),
+        ..WebRtcConfig::default()
     }
 }
 

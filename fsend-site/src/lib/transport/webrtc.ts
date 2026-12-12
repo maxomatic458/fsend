@@ -12,9 +12,10 @@ export interface WebRtcConnection {
     dataChannel: RTCDataChannel;
 }
 
-function createPeerConnection(): RTCPeerConnection {
+/** `turn` adds TURN servers to fall back on. */
+function createPeerConnection(turn: RTCIceServer[]): RTCPeerConnection {
     return new RTCPeerConnection({
-        iceServers: [{ urls: STUN_SERVERS }],
+        iceServers: [{ urls: STUN_SERVERS }, ...turn],
     });
 }
 
@@ -34,11 +35,11 @@ function waitIceGathering(pc: RTCPeerConnection): Promise<void> {
     });
 }
 
-export async function createOfferer(): Promise<{
+export async function createOfferer(turn: RTCIceServer[]): Promise<{
     connection: WebRtcConnection;
     offerSdp: string;
 }> {
-    const pc = createPeerConnection();
+    const pc = createPeerConnection(turn);
     const controlChannel = pc.createDataChannel("control", { ordered: true });
     const dataChannel = pc.createDataChannel("data", { ordered: true });
     controlChannel.binaryType = "arraybuffer";
@@ -57,7 +58,10 @@ export async function createOfferer(): Promise<{
     };
 }
 
-export async function createAnswerer(offerSdp: string): Promise<{
+export async function createAnswerer(
+    offerSdp: string,
+    turn: RTCIceServer[],
+): Promise<{
     pc: RTCPeerConnection;
     channelsReady: Promise<{
         controlChannel: RTCDataChannel;
@@ -65,7 +69,7 @@ export async function createAnswerer(offerSdp: string): Promise<{
     }>;
     answerSdp: string;
 }> {
-    const pc = createPeerConnection();
+    const pc = createPeerConnection(turn);
 
     const channels = new Map<string, RTCDataChannel>();
     const channelsReady = new Promise<{

@@ -8,6 +8,12 @@ let serveSecs = SERVE_SECS;
 const sessions = new Map(); // nameplate -> { sender, transports }
 const served = new Map(); // nameplate -> { server, transports, waiting: id -> receiver }
 let counter = 0;
+let iceServers = [];
+
+/** TURN servers the relay hands to WebRTC pairings from now on. */
+export function setIceServers(servers) {
+    iceServers = servers;
+}
 
 /** The nameplate of a served code, as the relay derives it from the owner. */
 export function servedNameplate(owner) {
@@ -155,9 +161,10 @@ class FakeWebSocket {
     _pair(receiver, transport, nameplate) {
         this._peer = receiver;
         receiver._peer = this;
+        const turn = transport === "webrtc" && iceServers.length ? { ice_servers: iceServers } : {};
         // Only the receiver reports stats.
-        receiver._json({ type: "paired", transport, stats_token: `token-${nameplate}` });
-        this._json({ type: "paired", transport });
+        receiver._json({ type: "paired", transport, stats_token: `token-${nameplate}`, ...turn });
+        this._json({ type: "paired", transport, ...turn });
     }
 
     close() {
@@ -198,4 +205,5 @@ export function resetRelay() {
     for (const { server } of served.values()) server.close();
     serveSecs = SERVE_SECS;
     counter = 0;
+    iceServers = [];
 }

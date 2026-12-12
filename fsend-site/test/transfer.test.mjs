@@ -16,6 +16,7 @@ import {
     jsonFrame,
     sleep,
     unzip,
+    setIceServers,
 } from "./harness/index.mjs";
 import { ice, sctpLimits } from "./harness/webrtc.mjs";
 import { reopening, storageLimit } from "./harness/fs-access.mjs";
@@ -733,6 +734,38 @@ describe("stats", () => {
         await Promise.all([senderDone, receiverDone]);
 
         assert.deepEqual(getBeacons(), []);
+    });
+});
+
+describe("turn", () => {
+    const TURN = {
+        urls: ["turn:turn.test:3478?transport=udp", "turns:turn.test:443?transport=tcp"],
+        username: "user",
+        credential: "secret",
+    };
+
+    test("without a direct path, peers connect through the TURN servers the relay hands out", async () => {
+        ice.outcome = "turn";
+        try {
+            const spec = { "a.bin": bytes(300_000, 301) };
+            const without = await transfer(spec);
+            assert.match(without.recv.error ?? "", /WebRTC connection failed/);
+
+            setIceServers([TURN]);
+            const relayed = await transfer(spec);
+            assert.equal(relayed.recv.error, null);
+            assert.equal(relayed.send.error, null);
+            // Both sides of the second transfer, after the public STUN servers.
+            for (const pc of peerConnections.slice(-2)) {
+                const [stun, turn, ...more] = pc.config.iceServers;
+                assert.match([stun.urls].flat()[0], /^stun:/);
+                assert.deepEqual([turn, more], [TURN, []]);
+            }
+            const [beacon] = getBeacons();
+            assert.equal(beacon.body.route, "relay");
+        } finally {
+            ice.outcome = "connect";
+        }
     });
 });
 

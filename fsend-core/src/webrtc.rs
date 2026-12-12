@@ -17,12 +17,13 @@ use tokio_util::io::StreamReader;
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelState};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-    RTCIceCandidateType, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState,
-    RTCSessionDescription, SettingEngineBuilder,
+    RTCIceCandidateType, RTCIceGatheringState, RTCIceServer, RTCIceTransportPolicy,
+    RTCPeerConnectionState, RTCSessionDescription, SettingEngineBuilder,
 };
 use webrtc::runtime::TokioRuntime;
 
 use fsend_proto::peer::limits::WINDOW;
+use fsend_proto::relay::IceServer;
 
 use crate::transfer::{ByteStream, ConnectionKind, Transport};
 use crate::{Error, Timeout};
@@ -57,6 +58,10 @@ impl From<webrtc::error::Error> for Error {
 #[derive(Debug, Clone)]
 pub struct WebRtcConfig {
     pub stun_servers: Vec<String>,
+    /// TURN servers from the relay, to fall back on.
+    pub turn_servers: Vec<IceServer>,
+    /// Whether to connect only through TURN.
+    pub relay_only: bool,
     pub bind_addrs: Vec<SocketAddr>,
     /// Whether to offer loopback candidates.
     pub loopback: bool,
@@ -68,11 +73,18 @@ impl Default for WebRtcConfig {
     fn default() -> Self {
         Self {
             stun_servers: DEFAULT_STUN_SERVERS.iter().map(|s| s.to_string()).collect(),
+            turn_servers: vec![],
+            relay_only: false,
             bind_addrs: DEFAULT_BIND_ADDRS.to_vec(),
             loopback: false,
             ice_timeouts: None,
         }
     }
+}
+
+/// Whether the WebRTC stack here speaks `url`: STUN, or TURN over UDP.
+fn usable(url: &str) -> bool {
+    url.starts_with("stun:") || (url.starts_with("turn:") && !url.ends_with("transport=tcp"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,16 +330,32 @@ impl WebRtcTransfer {
         }
         let settings = settings.build();
 
-        let ice_servers = if config.stun_servers.is_empty() {
-            vec![]
+        let stun = RTCIceServer {
+            urls: config.stun_servers.clone(),
+            ..Default::default()
+        };
+        let turn = config.turn_servers.iter().map(|server| RTCIceServer {
+            urls: server
+                .urls
+                .iter()
+                .filter(|url| usable(url))
+                .cloned()
+                .collect(),
+            username: server.username.clone().unwrap_or_default(),
+            credential: server.credential.clone().unwrap_or_default(),
+        });
+        let ice_servers = std::iter::once(stun)
+            .chain(turn)
+            .filter(|server| !server.urls.is_empty())
+            .collect();
+        let policy = if config.relay_only {
+            RTCIceTransportPolicy::Relay
         } else {
-            vec![RTCIceServer {
-                urls: config.stun_servers.clone(),
-                ..Default::default()
-            }]
+            RTCIceTransportPolicy::All
         };
         let rtc_config = RTCConfigurationBuilder::new()
             .with_ice_servers(ice_servers)
+            .with_ice_transport_policy(policy)
             .build();
 
         let pc = PeerConnectionBuilder::new()
@@ -373,10 +401,6 @@ impl WebRtcTransfer {
             .ok_or(Error::Internal("no local description"))
     }
 
-    pub async fn create_offerer() -> Result<(Self, String), Error> {
-        Self::create_offerer_with(&WebRtcConfig::default()).await
-    }
-
     pub async fn create_offerer_with(config: &WebRtcConfig) -> Result<(Self, String), Error> {
         let mut this = Self::new(config, None, None).await?;
 
@@ -395,10 +419,6 @@ impl WebRtcTransfer {
         let answer = RTCSessionDescription::answer(answer_sdp.to_string())?;
         self.pc.set_remote_description(answer).await?;
         Ok(())
-    }
-
-    pub async fn create_answerer(offer_sdp: &str) -> Result<(Self, String), Error> {
-        Self::create_answerer_with(offer_sdp, &WebRtcConfig::default()).await
     }
 
     pub async fn create_answerer_with(

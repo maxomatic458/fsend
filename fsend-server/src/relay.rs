@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicUsize, Ordering},
@@ -22,7 +22,7 @@ use axum::{
 use fsend_proto::{
     code::{Nameplate, Owner},
     relay::{
-        ClientMessage, Error, MAX_FRAME_BYTES, MAX_RECEIVERS, MAX_SIGNAL_BYTES, PATH,
+        ClientMessage, Error, IceServer, MAX_FRAME_BYTES, MAX_RECEIVERS, MAX_SIGNAL_BYTES, PATH,
         ServerMessage, Transport, VERSION,
     },
 };
@@ -35,6 +35,7 @@ use tracing::info;
 
 use crate::limits::{Connected, Limits, client_ip};
 use crate::stats::Stats;
+use crate::turn::Turn;
 use crate::{Config, random_token};
 
 /// Signals queued for a peer that is still reading earlier ones.
@@ -51,12 +52,14 @@ pub(crate) fn router(config: Config, stats: Option<Arc<Stats>>) -> Router {
         config.connections_per_ip,
         config.sessions_per_minute,
     ));
+    let turn = config.turn.clone().map(Turn::new);
     let relay = Arc::new(Relay {
         config,
         slots: Mutex::default(),
         active: AtomicUsize::new(0),
         limits,
         stats,
+        turn,
     });
     Router::new().route(PATH, get(upgrade)).with_state(relay)
 }
@@ -67,11 +70,13 @@ struct Relay {
     active: AtomicUsize,
     limits: Arc<Limits>,
     stats: Option<Arc<Stats>>,
+    turn: Option<Arc<Turn>>,
 }
 
 enum Slot {
     Open {
         transports: Vec<Transport>,
+        ip: IpAddr,
         join: oneshot::Sender<Result<Peer, Error>>,
         expires_at: Instant,
     },
@@ -96,6 +101,7 @@ struct Served {
 
 struct Waiting {
     transport: Transport,
+    ip: IpAddr,
     attached: oneshot::Sender<Result<Peer, Error>>,
 }
 
@@ -127,6 +133,7 @@ type Joined = oneshot::Receiver<Result<Peer, Error>>;
 
 struct Peer {
     transport: Transport,
+    ice_servers: Vec<IceServer>,
     link: Link,
     /// When pairing must be done, shared by both sides.
     deadline: Instant,
@@ -179,7 +186,11 @@ impl Relay {
     }
 
     /// Opens a session under a fresh nameplate, or `None` when full.
-    fn open(self: &Arc<Self>, transports: Vec<Transport>) -> Option<(Nameplate, Joined, Active)> {
+    fn open(
+        self: &Arc<Self>,
+        transports: Vec<Transport>,
+        ip: IpAddr,
+    ) -> Option<(Nameplate, Joined, Active)> {
         let active = self.reserve()?;
         let now = Instant::now();
         let (join, joined) = oneshot::channel();
@@ -192,6 +203,7 @@ impl Relay {
             nameplate.clone(),
             Slot::Open {
                 transports,
+                ip,
                 join,
                 expires_at: now + self.config.session_ttl,
             },
@@ -212,6 +224,14 @@ impl Relay {
             slots.remove(nameplate);
         }
         true
+    }
+
+    /// TURN servers for a pairing of `ips` over `transport`, if any.
+    async fn ice_servers(&self, transport: Transport, ips: &[IpAddr]) -> Vec<IceServer> {
+        match &self.turn {
+            Some(turn) if transport == Transport::Webrtc => turn.issue(ips).await,
+            _ => vec![],
+        }
     }
 
     /// Takes the code over from any earlier server.
@@ -274,13 +294,14 @@ async fn connection(mut ws: Socket, relay: Arc<Relay>, connected: Connected) {
     if !relay.limits.attempt(&connected) {
         return ws.fail(Error::Busy).await;
     }
+    let ip = connected.ip();
     match message {
-        ClientMessage::Create { transports, .. } => create(ws, relay, transports).await,
+        ClientMessage::Create { transports, .. } => create(ws, relay, transports, ip).await,
         ClientMessage::Join {
             nameplate,
             transports,
             ..
-        } => join(ws, relay, nameplate, transports).await,
+        } => join(ws, relay, nameplate, transports, ip).await,
         ClientMessage::Serve {
             transports, owner, ..
         } => serve(ws, relay, transports, owner).await,
@@ -298,8 +319,8 @@ fn has_supported_version(text: &str) -> bool {
     serde_json::from_str::<Versioned>(text).is_ok_and(|v| v.version == Some(VERSION.into()))
 }
 
-async fn create(mut ws: Socket, relay: Arc<Relay>, transports: Vec<Transport>) {
-    let Some((nameplate, mut joined, _active)) = relay.open(transports) else {
+async fn create(mut ws: Socket, relay: Arc<Relay>, transports: Vec<Transport>, ip: IpAddr) {
+    let Some((nameplate, mut joined, _active)) = relay.open(transports, ip) else {
         return ws.fail(Error::Busy).await;
     };
     info!(%nameplate, "session created");
@@ -350,7 +371,13 @@ async fn create(mut ws: Socket, relay: Arc<Relay>, transports: Vec<Transport>) {
     }
 }
 
-async fn join(ws: Socket, relay: Arc<Relay>, nameplate: Nameplate, transports: Vec<Transport>) {
+async fn join(
+    ws: Socket,
+    relay: Arc<Relay>,
+    nameplate: Nameplate,
+    transports: Vec<Transport>,
+    ip: IpAddr,
+) {
     // A one-time nameplate is consumed by the first attempt, whatever happens next.
     let slot = {
         let mut slots = relay.slots();
@@ -359,13 +386,16 @@ async fn join(ws: Socket, relay: Arc<Relay>, nameplate: Nameplate, transports: V
             _ => slots.remove(&nameplate),
         }
     };
-    let (offered, join) = match slot {
-        Some(Slot::Served(served)) => return join_served(ws, relay, served, transports).await,
+    let (offered, sender_ip, join) = match slot {
+        Some(Slot::Served(served)) => {
+            return join_served(ws, relay, served, transports, ip).await;
+        }
         Some(Slot::Open {
             transports,
+            ip,
             join,
             expires_at,
-        }) if expires_at > Instant::now() => (transports, join),
+        }) if expires_at > Instant::now() => (transports, ip, join),
         Some(Slot::Open { join, .. }) => {
             let _ = join.send(Err(Error::Expired));
             return ws.fail(Error::Expired).await;
@@ -380,10 +410,12 @@ async fn join(ws: Socket, relay: Arc<Relay>, nameplate: Nameplate, transports: V
     };
     info!(%nameplate, ?transport, "session joined");
 
+    let ice_servers = relay.ice_servers(transport, &[sender_ip, ip]).await;
     let (theirs, ours) = Link::pair();
     let deadline = Instant::now() + relay.config.pair_timeout;
     let peer = Peer {
         transport,
+        ice_servers: ice_servers.clone(),
         link: theirs,
         deadline,
     };
@@ -392,6 +424,7 @@ async fn join(ws: Socket, relay: Arc<Relay>, nameplate: Nameplate, transports: V
     }
     let peer = Peer {
         transport,
+        ice_servers,
         link: ours,
         deadline,
     };
@@ -474,6 +507,7 @@ async fn join_served(
     relay: Arc<Relay>,
     served: Arc<Served>,
     transports: Vec<Transport>,
+    ip: IpAddr,
 ) {
     let mut offered = served.transports.iter().copied();
     let Some(transport) = offered.find(|t| transports.contains(t)) else {
@@ -492,6 +526,7 @@ async fn join_served(
         id.clone(),
         Waiting {
             transport,
+            ip,
             attached,
         },
     );
@@ -529,17 +564,21 @@ async fn attach(
     let waiting = served.and_then(|served| served.waiting().remove(&id));
     let Some(Waiting {
         transport,
+        ip,
         attached,
     }) = waiting
     else {
         return ws.fail(Error::NotFound).await;
     };
+    let sender_ip = connected.ip();
     // From here the code's seats bound these connections, not the address.
     drop(connected);
+    let ice_servers = relay.ice_servers(transport, &[sender_ip, ip]).await;
     let (theirs, ours) = Link::pair();
     let deadline = Instant::now() + relay.config.pair_timeout;
     let peer = Peer {
         transport,
+        ice_servers: ice_servers.clone(),
         link: theirs,
         deadline,
     };
@@ -548,6 +587,7 @@ async fn attach(
     }
     let peer = Peer {
         transport,
+        ice_servers,
         link: ours,
         deadline,
     };
@@ -559,12 +599,14 @@ async fn attach(
 async fn forward(mut ws: Socket, config: &Config, peer: Peer, stats_token: Option<String>) {
     let Peer {
         transport,
+        ice_servers,
         mut link,
         deadline,
     } = peer;
     let paired = ServerMessage::Paired {
         transport,
         stats_token,
+        ice_servers,
     };
     if !ws.send_json(&paired).await {
         return;

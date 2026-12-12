@@ -417,8 +417,8 @@ mod bindings {
             resume::{Conflict, ConflictPolicy, Local, Plan},
         },
         relay::{
-            self, ClientMessage, DECIDE_TIMEOUT, FIRST_RETRY, LAST_RETRY, MAX_RECEIVERS, Transport,
-            VERSION, WRONG_CODES, WRONG_CODES_PER_SEC,
+            self, ClientMessage, DECIDE_TIMEOUT, FIRST_RETRY, IceServer, LAST_RETRY, MAX_RECEIVERS,
+            Transport, VERSION, WRONG_CODES, WRONG_CODES_PER_SEC,
         },
         stats::{Platform, Report, Route},
     };
@@ -436,6 +436,7 @@ mod bindings {
             Owner::decl(&cfg),
             ClientMessage::decl(&cfg),
             ServerMessage::decl(&cfg),
+            IceServer::decl(&cfg),
             relay::Error::decl(&cfg),
             Transport::decl(&cfg),
             Sealed::decl(&cfg),

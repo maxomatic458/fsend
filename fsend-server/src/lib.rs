@@ -1,6 +1,7 @@
 mod limits;
 mod relay;
 mod stats;
+mod turn;
 
 use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
@@ -8,6 +9,8 @@ use axum::{http::HeaderName, routing::get};
 use tokio::net::TcpListener;
 
 use crate::stats::Stats;
+
+pub use crate::turn::{DAILY_PER_IP, DEFAULT_BUDGET_GB, GB, LIVE_PER_IP, TurnConfig};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -32,6 +35,8 @@ pub struct Config {
     pub serve_ttl: Duration,
     /// How long a receiver of a served code waits for its server to attach.
     pub attach_timeout: Duration,
+    /// TURN for WebRTC pairings, none without it.
+    pub turn: Option<TurnConfig>,
 }
 
 impl Default for Config {
@@ -48,6 +53,7 @@ impl Default for Config {
             stats_token_ttl: Duration::from_secs(48 * 60 * 60),
             serve_ttl: Duration::from_secs(72 * 60 * 60),
             attach_timeout: Duration::from_secs(10),
+            turn: None,
         }
     }
 }
