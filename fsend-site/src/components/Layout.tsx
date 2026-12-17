@@ -2,18 +2,21 @@ import { Show, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 import { A } from "@solidjs/router";
 import { ThemeToggle } from "./ThemeToggle";
 import { Logo } from "./Logo";
+import { Ext } from "./Ext";
 import { FiGithub } from "solid-icons/fi";
 import { GITHUB_URL } from "../lib/links";
 import { formatAge } from "../lib/format";
 
+const AGE_REFRESH_MS = 60_000;
+
 export function Layout(props: { children: JSX.Element }) {
-    // Prerendered, so the build age is filled in on the client and refreshed each minute.
+    // Prerendered, so the build age is filled in on the client and kept up to date.
     const [age, setAge] = createSignal<string | null>(null);
 
     onMount(() => {
         const tick = () => setAge(formatAge(Date.now() - __BUILD_TIMESTAMP__));
         tick();
-        const timer = setInterval(tick, 60_000);
+        const timer = setInterval(tick, AGE_REFRESH_MS);
         onCleanup(() => clearInterval(timer));
     });
 
@@ -32,15 +35,13 @@ export function Layout(props: { children: JSX.Element }) {
                     >
                         Download
                     </A>
-                    <a
+                    <Ext
                         href={GITHUB_URL}
-                        target="_blank"
-                        rel="noopener noreferrer"
                         class="p-2 rounded-lg hover:text-ink hover:bg-surface-2 transition-colors"
-                        aria-label="fsend on GitHub"
+                        label="fsend on GitHub"
                     >
                         <FiGithub class="w-5 h-5" />
-                    </a>
+                    </Ext>
                     <ThemeToggle />
                 </nav>
             </header>
@@ -51,36 +52,32 @@ export function Layout(props: { children: JSX.Element }) {
                 <div class="flex flex-col sm:flex-row items-center justify-between gap-4 text-sm text-ink-faint">
                     <div class="flex items-center gap-2.5">
                         <Logo class="w-5" />
-                        <span>fsend — peer-to-peer file transfer in the browser</span>
+                        <span>fsend, peer-to-peer file transfer in the browser</span>
                     </div>
                     <div class="flex items-center gap-4">
                         <span class="font-mono text-[11.5px]">
                             <Show when={__BUILD_COMMIT_FULL__} fallback="dev">
-                                <a
+                                <Ext
                                     href={`${GITHUB_URL}/commit/${__BUILD_COMMIT_FULL__}`}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
                                     class="hover:text-ink-muted transition-colors"
                                 >
                                     {__BUILD_COMMIT__}
-                                </a>
+                                </Ext>
                             </Show>
-                            <span class="mx-1.5">·</span>
+                            <span class="mx-1.5">&middot;</span>
                             {__BUILD_TIME__}
                             <Show when={age()}>
                                 {(value) => <span class="ml-1.5">({value()})</span>}
                             </Show>
                         </span>
 
-                        <a
+                        <Ext
                             href={GITHUB_URL}
-                            target="_blank"
-                            rel="noopener noreferrer"
                             class="flex items-center gap-2 hover:text-ink-muted transition-colors"
                         >
                             <FiGithub class="w-4 h-4" />
                             GitHub
-                        </a>
+                        </Ext>
                     </div>
                 </div>
             </footer>

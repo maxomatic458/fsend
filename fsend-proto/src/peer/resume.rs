@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use xxhash_rust::xxh3::xxh3_128;
 
-use super::{AcceptedFile, CheckedFile, Entry};
+use super::{AcceptedFile, CheckedFile, Entry, checksum::Digest};
 
 /// Bytes sampled at each end of a fingerprinted range.
 pub const SAMPLE_BYTES: u64 = 1024 * 1024;
@@ -15,7 +15,7 @@ pub const SAMPLE_BYTES: u64 = 1024 * 1024;
 pub struct Fingerprint(pub u128);
 
 impl Fingerprint {
-    /// The `(start, end)` byte ranges of a file's first `len` bytes that are hashed, in order.
+    /// The `(start, end)` byte ranges that are hashed, in order.
     pub fn ranges(len: u64) -> Vec<(u64, u64)> {
         if len <= 2 * SAMPLE_BYTES {
             vec![(0, len)]
@@ -32,22 +32,15 @@ impl Fingerprint {
 
 impl Serialize for Fingerprint {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&format!("{:032x}", self.0))
+        serializer.collect_str(&Digest::from(&self.0.to_be_bytes()[..]))
     }
 }
 
 impl<'de> Deserialize<'de> for Fingerprint {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let hex = String::deserialize(deserializer)?;
-        let valid = hex.len() == 32
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        valid
-            .then(|| u128::from_str_radix(&hex, 16).ok())
-            .flatten()
-            .map(Self)
-            .ok_or_else(|| de::Error::custom("a fingerprint is 32 lowercase hex digits"))
+        Digest::parse_exact(&String::deserialize(deserializer)?)
+            .map(|bytes| Self(u128::from_be_bytes(bytes)))
+            .ok_or_else(|| de::Error::custom("a fingerprint is 16 bytes as lowercase hex"))
     }
 }
 
@@ -97,7 +90,7 @@ pub fn to_check(entries: &[Entry], local: &[Local]) -> Vec<CheckedFile> {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Conflict {
     pub id: u32,
-    /// False when the local entry is of another kind; it, and all below it, are skipped.
+    /// False when the local entry is of another kind. It, and all below it, are skipped.
     pub replaceable: bool,
 }
 
@@ -107,13 +100,15 @@ pub struct Conflict {
 pub struct Plan {
     /// Files to receive whatever the policy: new ones and resumed ones, in offer order.
     pub files: Vec<AcceptedFile>,
+    /// Files already complete, left out of the accept, in offer order.
+    pub complete: Vec<u32>,
     /// Directories to create, in offer order.
     pub dirs: Vec<u32>,
     pub conflicts: Vec<Conflict>,
 }
 
 impl Plan {
-    /// The files to accept under `policy`; a replaced file starts over.
+    /// The files to accept under `policy`. A replaced file starts over.
     pub fn accept(&self, policy: ConflictPolicy) -> Vec<AcceptedFile> {
         let mut files = self.files.clone();
         if policy == ConflictPolicy::Replace {
@@ -128,18 +123,21 @@ impl Plan {
             );
             files.sort_by_key(|file| file.id);
         }
+
         files
     }
 }
 
-/// Plans the receive of a valid offer. `verified` holds the ids of the checked files whose
-/// fingerprints matched: those resume, or are complete. Other existing files
-/// conflict, and so does anything in the way of an offered entry.
+/// `verified` holds the checked files whose fingerprints matched: those resume
+/// or are complete. Other existing files conflict.
+///
+/// # PANICS: if an entry's path is empty.
 pub fn plan(entries: &[Entry], local: &[Local], verified: &[u32]) -> Plan {
     let mut plan = Plan::default();
     let verified: HashSet<u32> = verified.iter().copied().collect();
     // Directories whose entries are skipped, since something else is in their place.
     let mut blocked = HashSet::<&[String]>::new();
+
     for (id, (entry, local)) in entries.iter().zip(local).enumerate() {
         let path = entry.path();
         if blocked.contains(&path[..path.len() - 1]) {
@@ -148,6 +146,7 @@ pub fn plan(entries: &[Entry], local: &[Local], verified: &[u32]) -> Plan {
             }
             continue;
         }
+
         let id = id as u32;
         let conflict = |replaceable| Conflict { id, replaceable };
         match (entry, *local) {
@@ -160,7 +159,7 @@ pub fn plan(entries: &[Entry], local: &[Local], verified: &[u32]) -> Plan {
             (Entry::File { size, .. }, Local::File { size: len }) => {
                 let prefix = len == 0 || (len <= *size && verified.contains(&id));
                 match prefix {
-                    true if len == *size => {}
+                    true if len == *size => plan.complete.push(id),
                     true => plan.files.push(AcceptedFile { id, offset: len }),
                     false => plan.conflicts.push(conflict(true)),
                 }
@@ -168,6 +167,7 @@ pub fn plan(entries: &[Entry], local: &[Local], verified: &[u32]) -> Plan {
             (Entry::File { .. }, Local::Dir | Local::Other) => plan.conflicts.push(conflict(false)),
         }
     }
+
     plan
 }
 
@@ -179,6 +179,7 @@ mod tests {
         Entry::File {
             path: path.iter().map(|s| s.to_string()).collect(),
             size,
+            checksum: None,
         }
     }
 
@@ -192,15 +193,17 @@ mod tests {
         AcceptedFile { id, offset }
     }
 
-    const MIB: u64 = SAMPLE_BYTES;
-
     #[test]
     fn small_ranges_are_hashed_whole_and_large_ones_at_both_ends() {
         let ranges = Fingerprint::ranges;
+        let sample = SAMPLE_BYTES;
         assert_eq!(ranges(0), [(0, 0)]);
-        assert_eq!(ranges(MIB), [(0, MIB)]);
-        assert_eq!(ranges(2 * MIB), [(0, 2 * MIB)]);
-        assert_eq!(ranges(2 * MIB + 1), [(0, MIB), (MIB + 1, 2 * MIB + 1)]);
+        assert_eq!(ranges(sample), [(0, sample)]);
+        assert_eq!(ranges(2 * sample), [(0, 2 * sample)]);
+        assert_eq!(
+            ranges(2 * sample + 1),
+            [(0, sample), (sample + 1, 2 * sample + 1)]
+        );
     }
 
     #[test]
@@ -217,7 +220,13 @@ mod tests {
             serde_json::to_string(&Fingerprint(1)).unwrap(),
             r#""00000000000000000000000000000001""#
         );
-        for bad in [r#""1""#, r#""+0000000000000000000000000000001""#, "1"] {
+        for bad in [
+            r#""1""#,
+            r#""+0000000000000000000000000000001""#,
+            r#""E56767A1277B0357A6D715EA3EBEAD85""#,
+            r#""e56767a1277b0357a6d715ea3ebead8500""#,
+            "1",
+        ] {
             assert!(serde_json::from_str::<Fingerprint>(bad).is_err(), "{bad}");
         }
     }
@@ -271,6 +280,7 @@ mod tests {
         ];
         let plan = plan(&entries, &local, &[1, 2]);
         assert_eq!(plan.files, [at(0, 0), at(1, 4), at(5, 0)]);
+        assert_eq!(plan.complete, [2, 6]);
         assert_eq!(
             plan.conflicts,
             [

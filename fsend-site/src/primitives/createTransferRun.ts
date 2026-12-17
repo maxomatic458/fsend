@@ -4,7 +4,7 @@ import type { ConnectionKind } from "../lib/transfer/events";
 
 /**
  * Shared parts of a transfer attempt: progress tracker, connection kind, error
- * and abort controller. Holds no state signal — each side owns its own.
+ * and abort controller. Each side owns its own state signal.
  */
 export function createTransferRun() {
     const tracker = createProgressTracker();
@@ -51,5 +51,10 @@ export function createTransferRun() {
 export function stepOf(state: string, first: string): number {
     if (state === first) return 0;
     if (state === "transferring" || state === "completed") return 2;
+
     return 1;
 }
+
+/** 0-100, and `empty` when there is nothing to do. */
+export const percentOf = (done: number, total: number, empty = 100) =>
+    total > 0 ? Math.min(100, (done / total) * 100) : empty;

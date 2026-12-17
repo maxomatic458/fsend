@@ -1,6 +1,11 @@
 import { createSignal, onMount } from "solid-js";
 import { FiSun, FiMoon } from "solid-icons/fi";
 
+/** Where the choice is kept. index.html reads it too. */
+const STORAGE_KEY = "theme";
+/** The canvas of each theme, for the browser's UI. Match index.html. */
+const THEME_COLORS = { dark: "#151515", light: "#f7f5f2" };
+
 export function ThemeToggle() {
     const [dark, setDark] = createSignal(true);
 
@@ -11,15 +16,17 @@ export function ThemeToggle() {
 
     const toggle = () => {
         const next = !dark();
+        const theme = next ? "dark" : "light";
+
         setDark(next);
         document.documentElement.classList.toggle("dark", next);
         document
             .querySelector('meta[name="theme-color"]')
-            ?.setAttribute("content", next ? "#151515" : "#f7f5f2");
+            ?.setAttribute("content", THEME_COLORS[theme]);
         try {
-            localStorage.setItem("theme", next ? "dark" : "light");
+            localStorage.setItem(STORAGE_KEY, theme);
         } catch {
-            // Site data is blocked; the choice lasts until the page is left.
+            // Site data is blocked, so the choice lasts until the page is left.
         }
     };
 

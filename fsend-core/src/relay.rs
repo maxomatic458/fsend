@@ -1,91 +1,68 @@
 use std::time::Duration;
 
-use fsend_proto::{
-    code::Code,
-    pairing::{Channel, ConnectionInfo, PairingError, Pake, Role, Sealed, Signal},
-    relay::{ClientMessage, ErrorCode, PATH, ServerMessage, Transport, VERSION},
-};
+use fsend_proto::code::{Code, ServeKey};
+use fsend_proto::pairing::{Channel, ConnectionInfo, PairingError, Pake, Role, Sealed, Signal};
+use fsend_proto::peer::{Offer, offer};
+use fsend_proto::relay::{ClientMessage, IceServer, PATH, ServerMessage, Transport, VERSION};
 use futures_util::{SinkExt, StreamExt};
-use thiserror::Error;
-use tokio::{net::TcpStream, time::timeout};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use url::Url;
 
+use crate::transfer::Outgoing;
+use crate::{Error, Timeout};
+
 /// For connecting and for each reply of the relay.
-pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// For each signal from the peer; the relay gives the two sides a minute.
-pub(crate) const PEER_TIMEOUT: Duration = Duration::from_secs(60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// For each signal from the peer.
+const PEER_TIMEOUT: Duration = Duration::from_secs(60);
+/// For the receiver's user. The relay's deadline comes first.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// For anything from the relay while serving, pings included. It pings every 20 seconds.
+const RELAY_SILENCE: Duration = Duration::from_secs(60);
 /// In order of preference.
-pub(crate) const TRANSPORTS: [Transport; 2] = [Transport::Iroh, Transport::Webrtc];
+const TRANSPORTS: [Transport; 2] = [Transport::Iroh, Transport::Webrtc];
 
-#[derive(Debug, Error)]
-pub enum RelayError {
-    #[error("could not reach the relay: {0}")]
-    Connect(tokio_tungstenite::tungstenite::Error),
-    #[error("timed out connecting to the relay")]
-    ConnectTimeout,
-    #[error("relay connection: {0}")]
-    WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
-    #[error("the relay connection closed")]
-    Closed,
-    #[error("timed out waiting for the relay or the other side")]
-    Timeout,
-    #[error("relay error ({code:?}): {message}")]
-    Relay { code: ErrorCode, message: String },
-    #[error("pairing failed: {0}")]
-    Pairing(#[from] PairingError),
-    #[error("protocol error: {0}")]
-    Protocol(&'static str),
-}
-
-impl RelayError {
-    /// A message for the errors a user can act on.
-    pub fn user_message(&self) -> Option<String> {
-        let message = match self {
-            Self::Connect(_) | Self::ConnectTimeout | Self::Timeout => self.to_string(),
-            Self::Pairing(PairingError::WrongCode) => {
-                "the codes did not match. A code works only once, so start a new session and try again.".into()
-            }
-            Self::Relay { code, .. } => match code {
-                ErrorCode::NotFound => {
-                    "no session with this code. Check the code; a code works only once.".into()
-                }
-                ErrorCode::Expired => "the code expired. Start a new session.".into(),
-                ErrorCode::Version => {
-                    "the relay speaks another protocol version. Update fsend.".into()
-                }
-                ErrorCode::Busy => "the relay is busy. Try again later.".into(),
-                ErrorCode::PeerLeft => "the other side left.".into(),
-                ErrorCode::NoCommonTransport => {
-                    "the two sides have no connection type in common. Update fsend on both sides.".into()
-                }
-                ErrorCode::Protocol => return None,
-            },
-            Self::WebSocket(_) | Self::Closed | Self::Pairing(_) | Self::Protocol(_) => {
-                return None;
-            }
-        };
-        Some(message)
+impl From<tungstenite::Error> for Error {
+    fn from(e: tungstenite::Error) -> Self {
+        Self::RelayLost(e.to_string())
     }
 }
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// The relay connection once both sides proved they hold the same code.
 pub struct Relay {
     ws: WsStream,
     channel: Channel,
     pub transport: Transport,
+    /// Receiver: the token for reporting stats to the server.
+    pub stats_token: Option<String>,
+    /// TURN servers the relay handed out for a WebRTC connection.
+    pub ice_servers: Vec<IceServer>,
 }
 
-/// Creates a session at the relay at `base_url` and pairs with whoever joins
-/// it; `show_code` gets the code for the receiver. `app` names this client to the peer.
+/// What the relay tells both sides once the receiver joined.
+struct Paired {
+    transport: Transport,
+    stats_token: Option<String>,
+    ice_servers: Vec<IceServer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    Accepted,
+    Rejected(Option<String>),
+}
+
 pub async fn pair_as_sender(
-    base_url: &Url,
+    server_url: &Url,
     app: &str,
+    outgoing: &Outgoing,
     show_code: impl FnOnce(&Code),
-) -> Result<Relay, RelayError> {
-    let mut ws = connect(base_url).await?;
+) -> Result<Relay, Error> {
+    let mut ws = connect(server_url).await?;
     send(
         &mut ws,
         &ClientMessage::Create {
@@ -94,24 +71,122 @@ pub async fn pair_as_sender(
         },
     )
     .await?;
+
     let ServerMessage::Created {
         nameplate,
         expires_in,
     } = recv_message(&mut ws, CONNECT_TIMEOUT).await?
     else {
-        return Err(RelayError::Protocol("expected created"));
+        return Err(protocol("expected created"));
     };
-    let code = Code::with_random_password(&nameplate);
+    let code = Code::with_random_password(&nameplate)
+        .ok_or_else(|| protocol("a served nameplate for a one-time code"))?;
     show_code(&code);
 
     let wait = Duration::from_secs(expires_in.into()) + CONNECT_TIMEOUT;
-    let transport = recv_paired(&mut ws, wait).await?;
-    handshake(ws, &code, Role::Sender, transport, app).await
+    offer(ws, &code, app, outgoing, wait).await
 }
 
-/// Joins the session of `code` at the relay at `base_url`.
-pub async fn pair_as_receiver(base_url: &Url, app: &str, code: &Code) -> Result<Relay, RelayError> {
-    let mut ws = connect(base_url).await?;
+/// Once paired within `wait`, proves the code and offers `outgoing`.
+async fn offer(
+    mut ws: WsStream,
+    code: &Code,
+    app: &str,
+    outgoing: &Outgoing,
+    wait: Duration,
+) -> Result<Relay, Error> {
+    let paired = recv_paired(&mut ws, wait).await?;
+    let mut relay = handshake(ws, code, Role::Sender, paired, app).await?;
+    let frames = relay.channel.seal_plaintext(&outgoing.encoded);
+    relay.send_frames(frames).await?;
+
+    Ok(relay)
+}
+
+/// The connection that serves a code and hears of each receiver that joins.
+pub struct Serving {
+    ws: WsStream,
+    /// How long the relay serves the code.
+    pub expires_in: Duration,
+}
+
+pub async fn serve(server_url: &Url, key: &ServeKey) -> Result<Serving, Error> {
+    let mut ws = connect(server_url).await?;
+    send(
+        &mut ws,
+        &ClientMessage::Serve {
+            version: VERSION,
+            transports: TRANSPORTS.to_vec(),
+            owner: key.owner(),
+        },
+    )
+    .await?;
+
+    match recv_message(&mut ws, CONNECT_TIMEOUT).await? {
+        ServerMessage::Serving {
+            nameplate,
+            expires_in,
+        } if nameplate == key.code().nameplate() => Ok(Serving {
+            ws,
+            expires_in: Duration::from_secs(expires_in.into()),
+        }),
+        _ => Err(protocol("expected serving")),
+    }
+}
+
+impl Serving {
+    /// The id of the next receiver that joins.
+    pub async fn incoming(&mut self) -> Result<String, Error> {
+        let next = async {
+            loop {
+                let next = timeout(RELAY_SILENCE, self.ws.next())
+                    .await
+                    .map_err(|_| Error::RelayLost("the relay stopped answering".into()))?;
+                if let Some(frame) = decode(next) {
+                    return frame;
+                }
+            }
+        };
+
+        match next.await? {
+            Frame::Message(ServerMessage::Incoming { id }) => Ok(id),
+            _ => Err(protocol("expected incoming")),
+        }
+    }
+
+    /// Turns the receiver away.
+    pub async fn decline(&mut self, id: String) -> Result<(), Error> {
+        send(&mut self.ws, &ClientMessage::Decline { id }).await
+    }
+}
+
+/// Pairs with the receiver `id` of the served `code` over a connection of
+/// its own, and offers `outgoing`.
+pub async fn attach(
+    server_url: &Url,
+    app: &str,
+    code: &Code,
+    id: String,
+    outgoing: &Outgoing,
+) -> Result<Relay, Error> {
+    let mut ws = connect(server_url).await?;
+    let attach = ClientMessage::Attach {
+        version: VERSION,
+        nameplate: code.nameplate(),
+        id,
+    };
+    send(&mut ws, &attach).await?;
+
+    offer(ws, code, app, outgoing, CONNECT_TIMEOUT).await
+}
+
+/// Returns the sender's offer, validated.
+pub async fn pair_as_receiver(
+    server_url: &Url,
+    app: &str,
+    code: &Code,
+) -> Result<(Relay, Offer), Error> {
+    let mut ws = connect(server_url).await?;
     send(
         &mut ws,
         &ClientMessage::Join {
@@ -121,8 +196,15 @@ pub async fn pair_as_receiver(base_url: &Url, app: &str, code: &Code) -> Result<
         },
     )
     .await?;
-    let transport = recv_paired(&mut ws, CONNECT_TIMEOUT).await?;
-    handshake(ws, code, Role::Receiver, transport, app).await
+
+    let paired = recv_paired(&mut ws, CONNECT_TIMEOUT).await?;
+    let mut relay = handshake(ws, code, Role::Receiver, paired, app).await?;
+    let Sealed::Offer(offer) = relay.recv_sealed(PEER_TIMEOUT).await? else {
+        return Err(protocol("expected an offer"));
+    };
+    offer::validate(&offer).map_err(Error::InvalidOffer)?;
+
+    Ok((relay, offer))
 }
 
 /// SPAKE2, then each side's sealed confirm proves both used the same code.
@@ -130,137 +212,227 @@ async fn handshake(
     mut ws: WsStream,
     code: &Code,
     role: Role,
-    transport: Transport,
+    paired: Paired,
     app: &str,
-) -> Result<Relay, RelayError> {
+) -> Result<Relay, Error> {
     let (pake, message) = Pake::start(code);
-    send_signal(&mut ws, Signal::Pake(message)).await?;
-    let Signal::Pake(peer_message) = recv_signal(&mut ws).await? else {
+    send_frame(&mut ws, Signal::Pake(message).encode()).await?;
+    let peer_message = recv_signal(&mut ws, PEER_TIMEOUT).await?;
+    let Some(Signal::Pake(peer_message)) = Signal::decode(&peer_message) else {
         return Err(PairingError::UnexpectedSignal.into());
     };
-    let mut channel = pake.finish(&peer_message, role)?;
 
-    let confirm = Sealed::Confirm { app: app.into() };
-    send_signal(&mut ws, Signal::Sealed(channel.seal(&confirm))).await?;
-    let Signal::Sealed(peer_confirm) = recv_signal(&mut ws).await? else {
-        return Err(PairingError::UnexpectedSignal.into());
-    };
-    let Sealed::Confirm { app } = channel.open(&peer_confirm)? else {
-        return Err(RelayError::Protocol("expected a confirm message"));
-    };
-    tracing::info!("paired with {app} via {transport:?}");
-    Ok(Relay {
+    let channel = pake.finish(&peer_message, role)?;
+    let Paired {
+        transport,
+        stats_token,
+        ice_servers,
+    } = paired;
+    let mut relay = Relay {
         ws,
         channel,
         transport,
-    })
+        stats_token,
+        ice_servers,
+    };
+
+    relay
+        .send_sealed(&Sealed::Confirm { app: app.into() })
+        .await?;
+    let Sealed::Confirm { app } = relay.recv_sealed(PEER_TIMEOUT).await? else {
+        return Err(protocol("expected a confirm message"));
+    };
+    tracing::info!("paired with {app} via {transport:?}");
+
+    Ok(relay)
 }
 
 impl Relay {
-    pub async fn send_connection(&mut self, info: ConnectionInfo) -> Result<(), RelayError> {
-        let sealed = self.channel.seal(&Sealed::Connection { info });
-        send_signal(&mut self.ws, Signal::Sealed(sealed)).await
+    pub async fn answer(&mut self) -> Result<Answer, Error> {
+        match self.recv_sealed(ANSWER_TIMEOUT).await? {
+            Sealed::Accept => Ok(Answer::Accepted),
+            Sealed::Reject { reason } => Ok(Answer::Rejected(reason)),
+            _ => Err(protocol("expected an answer to the offer")),
+        }
     }
 
-    pub async fn connection(&mut self) -> Result<ConnectionInfo, RelayError> {
-        let Signal::Sealed(sealed) = recv_signal(&mut self.ws).await? else {
-            return Err(PairingError::UnexpectedSignal.into());
-        };
-        match self.channel.open(&sealed)? {
+    pub async fn accept(&mut self) -> Result<(), Error> {
+        self.send_sealed(&Sealed::Accept).await
+    }
+
+    /// Ends the session.
+    pub async fn reject(mut self, reason: Option<String>) -> Result<(), Error> {
+        self.send_sealed(&Sealed::Reject { reason }).await?;
+        Ok(self.ws.close(None).await?)
+    }
+
+    pub async fn send_connection(&mut self, info: ConnectionInfo) -> Result<(), Error> {
+        self.send_sealed(&Sealed::Connection { info }).await
+    }
+
+    pub async fn connection(&mut self) -> Result<ConnectionInfo, Error> {
+        match self.recv_sealed(PEER_TIMEOUT).await? {
             Sealed::Connection { info } => Ok(info),
-            Sealed::Confirm { .. } => Err(RelayError::Protocol("repeated confirm message")),
+            _ => Err(protocol("expected connection info")),
+        }
+    }
+
+    async fn send_sealed(&mut self, message: &Sealed) -> Result<(), Error> {
+        let frames = self.channel.seal(message)?;
+        self.send_frames(frames).await
+    }
+
+    async fn send_frames(&mut self, frames: Vec<Vec<u8>>) -> Result<(), Error> {
+        for frame in frames {
+            send_frame(&mut self.ws, frame).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Each frame within `wait`.
+    async fn recv_sealed(&mut self, wait: Duration) -> Result<Sealed, Error> {
+        loop {
+            let frame = recv_signal(&mut self.ws, wait).await?;
+            if let Some(message) = self.channel.open(&frame)? {
+                return Ok(message);
+            }
         }
     }
 }
 
-/// Connects to the relay at `base_url` (`/relay` is appended).
-async fn connect(base_url: &Url) -> Result<WsStream, RelayError> {
-    let mut url = base_url.clone();
-    url.set_path(&format!("{}{PATH}", url.path().trim_end_matches('/')));
+/// `path` on the server at `server_url`, which may have a path of its own.
+pub(crate) fn endpoint(server_url: &Url, path: &str) -> Url {
+    let mut url = server_url.clone();
+    url.set_path(&format!("{}{path}", url.path().trim_end_matches('/')));
+
+    url
+}
+
+/// The relay on the server at `server_url`, over `wss` for `https`.
+async fn connect(server_url: &Url) -> Result<WsStream, Error> {
+    let mut url = endpoint(server_url, PATH);
+    let secure = matches!(url.scheme(), "https" | "wss");
+    url.set_scheme(if secure { "wss" } else { "ws" })
+        .map_err(|()| Error::RelayUnreachable(format!("not an http or ws URL: {server_url}")))?;
     let (ws, _) = timeout(CONNECT_TIMEOUT, connect_async(url.as_str()))
         .await
-        .map_err(|_| RelayError::ConnectTimeout)?
-        .map_err(RelayError::Connect)?;
+        .map_err(|_| Error::RelayUnreachable("timed out".into()))?
+        .map_err(|e| Error::RelayUnreachable(e.to_string()))?;
+
     Ok(ws)
 }
 
-async fn send(ws: &mut WsStream, message: &ClientMessage) -> Result<(), RelayError> {
+async fn send(ws: &mut WsStream, message: &ClientMessage) -> Result<(), Error> {
     let text = serde_json::to_string(message).expect("client messages serialize");
     Ok(ws.send(Message::text(text)).await?)
 }
 
-async fn send_signal(ws: &mut WsStream, signal: Signal) -> Result<(), RelayError> {
-    Ok(ws.send(Message::binary(signal.encode())).await?)
+async fn send_frame(ws: &mut WsStream, frame: Vec<u8>) -> Result<(), Error> {
+    Ok(ws.send(Message::binary(frame)).await?)
 }
 
 enum Frame {
     Message(ServerMessage),
-    Signal(Signal),
+    Signal(Vec<u8>),
 }
 
-/// The next relay message or peer signal within `wait`; a relay error fails.
-async fn recv(ws: &mut WsStream, wait: Duration) -> Result<Frame, RelayError> {
+/// A relay `error` fails.
+async fn recv(ws: &mut WsStream, wait: Duration) -> Result<Frame, Error> {
     let next = async {
         loop {
-            match ws.next().await {
-                Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
-                    Ok(ServerMessage::Error { code, message }) => {
-                        return Err(RelayError::Relay { code, message });
-                    }
-                    Ok(message) => return Ok(Frame::Message(message)),
-                    Err(_) => return Err(RelayError::Protocol("invalid relay message")),
-                },
-                Some(Ok(Message::Binary(data))) => {
-                    let signal = Signal::decode(&data).ok_or(PairingError::UnexpectedSignal)?;
-                    return Ok(Frame::Signal(signal));
-                }
-                Some(Ok(Message::Close(_))) | None => return Err(RelayError::Closed),
-                Some(Ok(_)) => {}
-                Some(Err(error)) => return Err(error.into()),
+            if let Some(frame) = decode(ws.next().await) {
+                return frame;
             }
         }
     };
-    timeout(wait, next).await.map_err(|_| RelayError::Timeout)?
+
+    timeout(wait, next)
+        .await
+        .map_err(|_| Error::Timeout(Timeout::Relay))?
 }
 
-async fn recv_message(ws: &mut WsStream, wait: Duration) -> Result<ServerMessage, RelayError> {
+/// `None` for pings and pongs. A relay `error` fails.
+fn decode(next: Option<Result<Message, tungstenite::Error>>) -> Option<Result<Frame, Error>> {
+    match next {
+        Some(Ok(Message::Text(text))) => Some(match serde_json::from_str(&text) {
+            Ok(ServerMessage::Error { code }) => Err(Error::Relay(code)),
+            Ok(message) => Ok(Frame::Message(message)),
+            Err(_) => Err(protocol("invalid relay message")),
+        }),
+        Some(Ok(Message::Binary(data))) => Some(Ok(Frame::Signal(data.to_vec()))),
+        Some(Ok(Message::Close(_))) | None => Some(Err(Error::RelayLost(
+            "the relay closed the connection".into(),
+        ))),
+        Some(Ok(_)) => None,
+        Some(Err(error)) => Some(Err(error.into())),
+    }
+}
+
+async fn recv_message(ws: &mut WsStream, wait: Duration) -> Result<ServerMessage, Error> {
     match recv(ws, wait).await? {
         Frame::Message(message) => Ok(message),
         Frame::Signal(_) => Err(PairingError::UnexpectedSignal.into()),
     }
 }
 
-async fn recv_paired(ws: &mut WsStream, wait: Duration) -> Result<Transport, RelayError> {
+async fn recv_paired(ws: &mut WsStream, wait: Duration) -> Result<Paired, Error> {
     match recv_message(ws, wait).await? {
-        ServerMessage::Paired { transport } => Ok(transport),
-        _ => Err(RelayError::Protocol("expected paired")),
+        ServerMessage::Paired {
+            transport,
+            stats_token,
+            ice_servers,
+        } => Ok(Paired {
+            transport,
+            stats_token,
+            ice_servers,
+        }),
+        _ => Err(protocol("expected paired")),
     }
 }
 
-async fn recv_signal(ws: &mut WsStream) -> Result<Signal, RelayError> {
-    match recv(ws, PEER_TIMEOUT).await? {
-        Frame::Signal(signal) => Ok(signal),
-        Frame::Message(_) => Err(RelayError::Protocol("unexpected relay message")),
+fn protocol(what: &str) -> Error {
+    Error::Protocol(format!("relay: {what}"))
+}
+
+/// Connection info that does not fit the paired transport.
+pub(crate) fn other_transport() -> Error {
+    Error::Protocol("connection info for another transport".into())
+}
+
+async fn recv_signal(ws: &mut WsStream, wait: Duration) -> Result<Vec<u8>, Error> {
+    match recv(ws, wait).await? {
+        Frame::Signal(frame) => Ok(frame),
+        Frame::Message(_) => Err(protocol("unexpected relay message")),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use fsend_proto::peer::checksum::{Algorithm, Digest};
+    use fsend_proto::peer::{Node, frame};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
     use super::*;
-    use fsend_relay::Config;
-    use tokio::{net::TcpListener, sync::oneshot};
+    use crate::transfer::test_support::{APP, UNKNOWN_CODE, bytes, server_url, start_server};
 
-    const APP: &str = "fsend-core tests";
-
-    fn ws(listener: &TcpListener) -> Url {
-        Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap()
+    fn file(name: &str, checksum: Option<&[u8]>) -> Node {
+        Node::File {
+            name: name.into(),
+            size: 3,
+            checksum: checksum.map(Digest::from),
+        }
     }
 
-    async fn start_relay() -> Url {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = ws(&listener);
-        tokio::spawn(fsend_relay::serve(listener, Config::default()));
-        url
+    /// Need not be valid.
+    fn offer_of(checksums: Option<Algorithm>, entries: Vec<Node>) -> Outgoing {
+        let offer = Offer { checksums, entries };
+        Outgoing {
+            encoded: frame::encode_body(&Sealed::Offer(offer.clone())).unwrap(),
+            offer,
+            sources: vec![],
+        }
     }
 
     fn iroh_info(id: &str) -> ConnectionInfo {
@@ -271,14 +443,16 @@ mod tests {
         }
     }
 
-    /// Pairs a sender with a receiver that uses `receiver_code(code)`.
-    async fn pair(
+    async fn pair_with(
         url: &Url,
+        outgoing: &Outgoing,
         receiver_code: impl FnOnce(Code) -> Code,
-    ) -> (Result<Relay, RelayError>, Result<Relay, RelayError>) {
+    ) -> (Result<Relay, Error>, Result<(Relay, Offer), Error>) {
         let (code_tx, code_rx) = oneshot::channel();
         tokio::join!(
-            pair_as_sender(url, APP, |code| code_tx.send(code.clone()).unwrap()),
+            pair_as_sender(url, APP, outgoing, |code: &Code| code_tx
+                .send(code.clone())
+                .unwrap()),
             async {
                 let code = receiver_code(code_rx.await.unwrap());
                 pair_as_receiver(url, APP, &code).await
@@ -286,20 +460,33 @@ mod tests {
         )
     }
 
+    async fn pair(
+        url: &Url,
+        receiver_code: impl FnOnce(Code) -> Code,
+    ) -> (Result<Relay, Error>, Result<Relay, Error>) {
+        let outgoing = offer_of(None, vec![file("a", None)]);
+        let (sender, receiver) = pair_with(url, &outgoing, receiver_code).await;
+        (sender, receiver.map(|(relay, _)| relay))
+    }
+
     #[tokio::test]
-    async fn both_sides_pair_through_the_relay_and_swap_connection_info() {
-        let url = start_relay().await;
-        let (sender, receiver) = pair(&url, |code| code).await;
-        let (mut sender, mut receiver) = (sender.unwrap(), receiver.unwrap());
+    async fn the_offer_comes_first_and_connection_info_once_accepted() {
+        let url = start_server().await;
+        let outgoing = offer_of(Some(Algorithm::Sha256), vec![file("a", Some(&[1; 32]))]);
+        let (sender, receiver) = pair_with(&url, &outgoing, |code| code).await;
+        let (mut sender, (mut receiver, offered)) = (sender.unwrap(), receiver.unwrap());
+        assert_eq!(offered, outgoing.offer);
         assert_eq!(sender.transport, Transport::Iroh);
         assert_eq!(receiver.transport, Transport::Iroh);
 
         let (sent, received) = tokio::join!(
             async {
+                assert_eq!(sender.answer().await.unwrap(), Answer::Accepted);
                 sender.send_connection(iroh_info("sender")).await.unwrap();
                 sender.connection().await.unwrap()
             },
             async {
+                receiver.accept().await.unwrap();
                 let info = receiver.connection().await.unwrap();
                 receiver
                     .send_connection(iroh_info("receiver"))
@@ -313,29 +500,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rejected_offer_ends_the_session() {
+        let url = start_server().await;
+        let (sender, receiver) = pair(&url, |code| code).await;
+        let (mut sender, receiver) = (sender.unwrap(), receiver.unwrap());
+
+        receiver.reject(Some("not now".into())).await.unwrap();
+        assert_eq!(
+            sender.answer().await.unwrap(),
+            Answer::Rejected(Some("not now".into()))
+        );
+        // Nothing but the relay's goodbye follows.
+        let err = sender.connection().await.err().unwrap();
+        assert!(
+            matches!(err, Error::Relay(fsend_proto::relay::Error::PeerLeft)),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_large_offer_spans_many_frames() {
+        const FILES: usize = 50_000;
+        let url = start_server().await;
+        // Checksums do not compress.
+        let digest_len = Algorithm::Sha256.digest_len();
+        let digests = bytes(FILES * digest_len, 0);
+        let entries: Vec<_> = (digests.chunks(digest_len).enumerate())
+            .map(|(i, digest)| file(&format!("file-{i}.bin"), Some(digest)))
+            .collect();
+        let outgoing = offer_of(Some(Algorithm::Sha256), entries);
+        assert!(
+            outgoing.encoded.len() > 40 * fsend_proto::relay::MAX_FRAME_BYTES,
+            "{} bytes",
+            outgoing.encoded.len()
+        );
+
+        let (sender, receiver) = pair_with(&url, &outgoing, |code| code).await;
+        sender.unwrap();
+        assert_eq!(receiver.unwrap().1, outgoing.offer);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_offer_fails_the_receiver() {
+        let url = start_server().await;
+        let outgoing = offer_of(None, vec![file("..", None)]);
+        let (_sender, receiver) = pair_with(&url, &outgoing, |code| code).await;
+        let err = receiver.err().unwrap();
+        assert!(matches!(err, Error::InvalidOffer(_)), "{err}");
+    }
+
+    #[tokio::test]
     async fn a_wrong_code_fails_on_both_sides() {
-        let url = start_relay().await;
+        let url = start_server().await;
         let (sender, receiver) =
             pair(&url, |code| Code::new(&code.nameplate(), "000000").unwrap()).await;
         for result in [sender, receiver] {
             let err = result.err().unwrap();
             assert!(
-                matches!(err, RelayError::Pairing(PairingError::WrongCode)),
+                matches!(err, Error::Pairing(PairingError::WrongCode)),
                 "{err}"
             );
-            assert!(err.user_message().unwrap().contains("did not match"));
         }
     }
 
     #[tokio::test]
     async fn an_unknown_code_is_reported() {
-        let url = start_relay().await;
-        let code = "ZZZZ000000".parse().unwrap();
+        let url = start_server().await;
+        let code = UNKNOWN_CODE.parse().unwrap();
         let err = pair_as_receiver(&url, APP, &code).await.err().unwrap();
         assert!(
-            err.user_message()
-                .unwrap()
-                .contains("no session with this code"),
+            matches!(err, Error::Relay(fsend_proto::relay::Error::NotFound)),
             "{err}"
         );
     }
@@ -343,7 +577,7 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_relay_message_is_a_protocol_error() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = ws(&listener);
+        let url = server_url(&listener);
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -354,30 +588,37 @@ mod tests {
             let _ = ws.next().await;
         });
 
-        let err = pair_as_sender(&url, APP, |_| {}).await.err().unwrap();
-        assert!(matches!(err, RelayError::Protocol(_)), "{err}");
+        let err = pair_as_sender(&url, APP, &offer_of(None, vec![file("a", None)]), |_| {})
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::Protocol(_)), "{err}");
     }
 
     #[tokio::test]
     async fn a_relay_that_hangs_up_is_a_closed_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = ws(&listener);
+        let url = server_url(&listener);
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             let _ = ws.close(None).await;
         });
 
-        let err = pair_as_sender(&url, APP, |_| {}).await.err().unwrap();
-        assert!(matches!(err, RelayError::Closed), "{err}");
+        let err = pair_as_sender(&url, APP, &offer_of(None, vec![file("a", None)]), |_| {})
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::RelayLost(_)), "{err}");
     }
 
     #[tokio::test]
     async fn an_unreachable_relay_is_reported() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = ws(&listener);
+        let url = server_url(&listener);
         drop(listener);
-        let result = pair_as_sender(&url, APP, |_| {}).await;
-        assert!(matches!(result, Err(RelayError::Connect(_))));
+        let result =
+            pair_as_sender(&url, APP, &offer_of(None, vec![file("a", None)]), |_| {}).await;
+        assert!(matches!(result, Err(Error::RelayUnreachable(_))));
     }
 }

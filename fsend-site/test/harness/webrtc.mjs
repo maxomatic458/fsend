@@ -1,11 +1,18 @@
 /**
- * How peers get on: "connect", "fail" as when ICE finds no route between
- * them, or "stall", neither connecting nor failing.
+ * How peers get on: "connect", "fail" as when ICE finds no route, "stall",
+ * neither connecting nor failing, or "turn" when only TURN gets through.
  */
 export const ice = { outcome: "connect" };
 
-/** What `sctp.maxMessageSize` reports once connected; a test may lower it. */
-export const sctpLimits = { maxMessageSize: 256 * 1024 };
+const hasTurn = (pc) =>
+    (pc.config.iceServers ?? []).some((server) =>
+        [server.urls].flat().some((url) => url.startsWith("turn")),
+    );
+
+const MAX_MESSAGE_SIZE = 256 * 1024;
+
+/** What `sctp.maxMessageSize` reports once connected, which a test may lower. */
+export const sctpLimits = { maxMessageSize: MAX_MESSAGE_SIZE };
 
 /** Offers waiting to be answered, keyed by the token embedded in the SDP. */
 const pendingOffers = new Map();
@@ -30,11 +37,12 @@ class FakeEventTarget {
 }
 
 function toArrayBuffer(data) {
-    // Real transport serialises; never hand the peer a view of our memory.
+    // A copy, as a real transport never hands the peer a view of our memory.
     if (data instanceof ArrayBuffer) return data.slice(0);
     if (ArrayBuffer.isView(data)) {
         return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
     }
+
     return data;
 }
 
@@ -125,6 +133,7 @@ export class FakePeerConnection extends FakeEventTarget {
     createDataChannel(label) {
         const ch = new FakeDataChannel(label, this._latency, this._instantDrain);
         this._channels.set(label, ch);
+
         return ch;
     }
 
@@ -162,16 +171,19 @@ export class FakePeerConnection extends FakeEventTarget {
         this._remote = offerer;
         offerer._remote = this;
         if (ice.outcome === "stall") return;
-        if (ice.outcome === "fail") {
+        const relayed = ice.outcome === "turn";
+        if (ice.outcome === "fail" || (relayed && !hasTurn(offerer) && !hasTurn(this))) {
             setTimeout(() => {
                 for (const pc of [offerer, this]) {
                     pc.connectionState = "failed";
                     pc._emit("connectionstatechange", {});
                 }
             }, this._latency);
+
             return;
         }
 
+        offerer._relayed = this._relayed = relayed;
         for (const [label, ch] of offerer._channels) {
             const mirror = new FakeDataChannel(label, this._latency, this._instantDrain);
             mirror._peer = ch;
@@ -201,7 +213,7 @@ export class FakePeerConnection extends FakeEventTarget {
     }
 
     async getStats() {
-        // Enough for getConnectionType() to report a direct connection.
+        // Enough for getConnectionType() to report the connection's route.
         const stats = new Map();
         stats.set("pair", {
             type: "candidate-pair",
@@ -209,8 +221,10 @@ export class FakePeerConnection extends FakeEventTarget {
             localCandidateId: "local",
             remoteCandidateId: "remote",
         });
-        stats.set("local", { type: "local-candidate", candidateType: "host" });
+        const candidateType = this._relayed ? "relay" : "host";
+        stats.set("local", { type: "local-candidate", candidateType });
         stats.set("remote", { type: "remote-candidate", candidateType: "host" });
+
         return stats;
     }
 
@@ -246,7 +260,9 @@ export class FakeRTCSessionDescription {
     }
 }
 
+/** Installs the fakes, returning every connection created from now on. */
 export function installWebRtc(globals, { latencyMs = 0, instantDrain = false } = {}) {
+    const created = [];
     globals.RTCPeerConnection = class extends FakePeerConnection {
         constructor(config) {
             super(config, latencyMs, instantDrain);
@@ -254,10 +270,12 @@ export function installWebRtc(globals, { latencyMs = 0, instantDrain = false } =
         }
     };
     globals.RTCSessionDescription = FakeRTCSessionDescription;
-    const created = [];
+
     return created;
 }
 
 export function resetWebRtc() {
     pendingOffers.clear();
+    ice.outcome = "connect";
+    sctpLimits.maxMessageSize = MAX_MESSAGE_SIZE;
 }

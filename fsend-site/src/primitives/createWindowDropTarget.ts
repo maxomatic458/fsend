@@ -1,5 +1,8 @@
 import { createSignal, onCleanup, onMount } from "solid-js";
 
+/** Drag types that carry files, the second from Firefox. */
+const FILE_TYPES = ["Files", "application/x-moz-file"];
+
 function isEditable(target: EventTarget | null): boolean {
     return (
         target instanceof HTMLElement &&
@@ -11,7 +14,8 @@ function looksLikeFiles(e: DragEvent): boolean {
     const types = e.dataTransfer?.types;
     if (!types) return true;
     const list = Array.from(types);
-    return list.length === 0 || list.includes("Files") || list.includes("application/x-moz-file");
+
+    return list.length === 0 || list.some((type) => FILE_TYPES.includes(type));
 }
 
 export function createWindowDropTarget(onFiles: (data: DataTransfer) => void) {
@@ -25,8 +29,8 @@ export function createWindowDropTarget(onFiles: (data: DataTransfer) => void) {
         setIsDragging(false);
     };
 
-    // Let a plain text drag land in an input normally; anything carrying files
-    // is ours regardless of where it is dropped.
+    // A plain text drag lands in an input as usual. Anything carrying files is
+    // ours, wherever it is dropped.
     const passThrough = (e: DragEvent) => !looksLikeFiles(e) && isEditable(e.target);
 
     const handleEnter = (e: DragEvent) => {
@@ -63,21 +67,15 @@ export function createWindowDropTarget(onFiles: (data: DataTransfer) => void) {
 
     // No window during prerender.
     onMount(() => {
-        window.addEventListener("dragenter", handleEnter);
-        window.addEventListener("dragover", handleOver);
-        window.addEventListener("dragleave", handleLeave);
-        window.addEventListener("dragend", clear);
-        window.addEventListener("drop", handleDrop);
-        window.addEventListener("mouseover", handleMouseOver);
-
-        onCleanup(() => {
-            window.removeEventListener("dragenter", handleEnter);
-            window.removeEventListener("dragover", handleOver);
-            window.removeEventListener("dragleave", handleLeave);
-            window.removeEventListener("dragend", clear);
-            window.removeEventListener("drop", handleDrop);
-            window.removeEventListener("mouseover", handleMouseOver);
-        });
+        const listeners = new AbortController();
+        const options = { signal: listeners.signal };
+        window.addEventListener("dragenter", handleEnter, options);
+        window.addEventListener("dragover", handleOver, options);
+        window.addEventListener("dragleave", handleLeave, options);
+        window.addEventListener("dragend", clear, options);
+        window.addEventListener("drop", handleDrop, options);
+        window.addEventListener("mouseover", handleMouseOver, options);
+        onCleanup(() => listeners.abort());
     });
 
     return isDragging;

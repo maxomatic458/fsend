@@ -41,3 +41,22 @@ export function Button(props: ButtonProps) {
         </button>
     );
 }
+
+/** A small underlined button for a secondary action. */
+export function TextButton(props: {
+    onClick: () => void;
+    /** Of what it shows and hides, if anything. */
+    expanded?: boolean;
+    class?: string;
+    children: JSX.Element;
+}) {
+    return (
+        <button
+            onClick={props.onClick}
+            aria-expanded={props.expanded}
+            class={`border-b border-line pb-0.5 hover:text-ink-muted transition-colors cursor-pointer ${props.class ?? ""}`}
+        >
+            {props.children}
+        </button>
+    );
+}

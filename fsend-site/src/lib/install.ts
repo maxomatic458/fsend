@@ -11,14 +11,14 @@ export const RELEASES_URL = `${GITHUB_URL}/releases`;
 export const RELEASE_NOTES_URL = `${RELEASES_URL}/tag/${CLI_VERSION}`;
 
 export type Method = {
-    /// The label in the second row of tabs.
+    /** The label in the second row of tabs. */
     label: string;
     title: string;
     note: string;
     shell: string;
     install: string;
     uninstall: string;
-    /// What uninstalling removes, besides the binary.
+    /** What uninstalling removes, besides the binary. */
     uninstallExtra?: string;
     script?: string;
 };
@@ -64,7 +64,7 @@ const CARGO: Method = {
     uninstall: sourceUninstall.trim(),
 };
 
-/// An archive of the latest release, which the install scripts also fetch.
+/** An archive of the latest release, which the install scripts also fetch. */
 const archive = (label: string, target: string, ext = "tar.gz") => ({
     label,
     file: `fsend-${target}.${ext}`,

@@ -2,6 +2,9 @@ import { createStore, produce } from "solid-js/store";
 import { TransferStats } from "../lib/stats";
 import type { TransferEntry } from "../lib/transfer/events";
 
+/** How often the speed and ETA are brought up to date. */
+export const SAMPLE_MS = 500;
+
 interface ProgressEntry {
     name: string;
     sizeBytes: number;
@@ -42,7 +45,7 @@ export function createProgressTracker() {
     }
 
     function initialize(items: TransferEntry[]) {
-        // A failed attempt never reaches complete(); stop its clock.
+        // A failed attempt never reaches complete(), so its clock is stopped here.
         stopClock();
 
         const entries = items.map((item) => ({
@@ -68,7 +71,6 @@ export function createProgressTracker() {
         stats.reset();
         stats.record(skippedBytes);
 
-        // Update speed/eta periodically
         statsInterval = setInterval(() => {
             stats.record(progress.totalTransferredBytes);
             const remainingBytes = progress.totalSizeBytes - progress.totalTransferredBytes;
@@ -78,7 +80,7 @@ export function createProgressTracker() {
                     p.etaSecs = stats.etaSecs(remainingBytes);
                 }),
             );
-        }, 500);
+        }, SAMPLE_MS);
     }
 
     /** `bytes` more of the entry at `index` arrived. */

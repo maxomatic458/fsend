@@ -1,11 +1,8 @@
-/** public/brand/logo.svg, or its all-flame variant. Decorative, and not draggable so it is never dropped as a file. */
-export function Logo(props: { class?: string; tint?: "brand" | "flame" }) {
+const SOURCES = { brand: "/brand/logo.svg", flame: "/brand/logo-flame.svg" };
+
+/** Decorative, and not draggable so it is never dropped as a file. */
+export function Logo(props: { class?: string; tint?: keyof typeof SOURCES }) {
     return (
-        <img
-            src={props.tint === "flame" ? "/brand/logo-flame.svg" : "/brand/logo.svg"}
-            alt=""
-            draggable={false}
-            class={props.class}
-        />
+        <img src={SOURCES[props.tint ?? "brand"]} alt="" draggable={false} class={props.class} />
     );
 }

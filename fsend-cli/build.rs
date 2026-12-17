@@ -1,5 +1,3 @@
-// Generates shell completions and a man page into `dist/` for release packaging.
-
 use clap::CommandFactory;
 use clap_complete::{Shell, generate_to};
 use std::{env, ffi::OsStr, fs, io, path::Path};
@@ -16,13 +14,13 @@ fn is_managed_checkout(dir: &Path) -> bool {
         .windows(2)
         .any(|w| w[0] == "registry" && w[1] == "src");
 
-    // Verify builds run from `<target-dir>/package/<pkg>-<ver>`; the parent name
-    // alone matches, as `--target-dir` varies.
+    // Verify builds run from `<target-dir>/package/<pkg>-<ver>`.
     let from_package = dir.parent().and_then(Path::file_name) == Some(OsStr::new("package"));
 
     from_registry || from_package
 }
 
+/// Generates shell completions and man pages into `dist/` for release packaging.
 fn main() -> io::Result<()> {
     println!("cargo:rerun-if-changed=src/cli.rs");
     println!("cargo:rerun-if-changed=build.rs");
@@ -33,22 +31,16 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
-    // Re-runs only when the files above change; `touch build.rs` to rebuild a
-    // deleted dist/.
+    // Re-runs only when these change. `touch build.rs` to rebuild dist/.
     let completions = manifest_dir.join("dist/completions");
     let man_dir = manifest_dir.join("dist/man");
     fs::create_dir_all(&completions)?;
     fs::create_dir_all(&man_dir)?;
 
     let mut cmd = Args::command();
-    for shell in [
-        Shell::Bash,
-        Shell::Zsh,
-        Shell::Fish,
-        Shell::PowerShell,
-        Shell::Elvish,
-    ] {
-        generate_to(shell, &mut cmd, "fsend", &completions)?;
+    let name = cmd.get_name().to_owned();
+    for &shell in Shell::value_variants() {
+        generate_to(shell, &mut cmd, &name, &completions)?;
     }
 
     clap_mangen::generate_to(Args::command(), &man_dir)?;

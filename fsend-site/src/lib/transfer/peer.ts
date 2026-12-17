@@ -1,24 +1,26 @@
 import { MAX_MESSAGE_BYTES } from "../../config";
 import {
     GOODBYE_TIMEOUT_MS,
-    HELLO_TIMEOUT_MS,
-    PEER_MIN_VERSION,
-    PEER_VERSION,
+    WINDOW,
     FrameDecoder,
     Role,
     encodeFrame,
-    negotiate,
+    type AcceptedFile,
+    type Entry,
     type ErrorReport,
+    type Offer,
     type PeerMessage,
     type ReceiverMessage,
     type SenderMessage,
     type Bytes,
-    type TopEntry,
 } from "../proto";
+import { nodeSize, presentBytes } from "../files/tree";
+import { messageOf } from "../format";
 import type { Link } from "../transport/session";
-import type { TransferEvent } from "./events";
+import { getConnectionType } from "../transport/webrtc";
+import type { TransferEvent, TransferListener } from "./events";
 
-/** A failed transfer, with the `error` the peer is told if it should know. */
+/** A failed transfer, with the `report` the peer is told if it should know. */
 export class TransferFailure extends Error {
     constructor(
         message: string,
@@ -28,32 +30,46 @@ export class TransferFailure extends Error {
     }
 }
 
-export const messageOf = (err: unknown): string =>
-    err instanceof Error ? err.message : String(err);
-
 export const protocolError = (detail: string): TransferFailure =>
     new TransferFailure(`Protocol error: ${detail}`, {
         code: "protocol",
         message: detail,
     });
 
-const VERSION_MISMATCH = "The other side runs an incompatible version of fsend. Update both sides.";
+/** Runs `check`, turning what it throws into a protocol error. */
+export async function asProtocolError<T>(check: () => T | Promise<T>): Promise<T> {
+    try {
+        return await check();
+    } catch (err) {
+        throw protocolError(messageOf(err));
+    }
+}
+
+/** A timeout while waiting on `what`, which the peer is told about. */
+export const timedOut = (what: string): TransferFailure =>
+    new TransferFailure(`Timed out: ${what}`, { code: "timeout", message: what });
+
+/** The other side chose to stop. */
+export class PeerCancelled extends TransferFailure {
+    constructor() {
+        super("The other side cancelled the transfer");
+    }
+}
 
 /** What a message means where the flow expects another one. */
 export function unexpected(message: PeerMessage): TransferFailure {
     switch (message.type) {
         case "error":
-            return new TransferFailure(
-                message.code === "version"
-                    ? VERSION_MISMATCH
-                    : `The other side failed: ${message.message}`,
-            );
+            return new TransferFailure(`The other side failed: ${message.message}`);
         case "cancel":
-            return new TransferFailure("The other side cancelled the transfer");
+            return new PeerCancelled();
         default:
             return protocolError(`unexpected ${message.type} message`);
     }
 }
+
+/** Data stream bytes not read yet. The window keeps a well-behaved peer below it. */
+const MAX_QUEUED_BYTES = 2 * WINDOW;
 
 /** What both sides send. */
 type Common = Extract<SenderMessage, ReceiverMessage>;
@@ -61,7 +77,10 @@ type Common = Extract<SenderMessage, ReceiverMessage>;
 /** What the peer sent on either channel. */
 type Incoming<In> = In | Uint8Array;
 
-/** Items in arrival order; fails once the link stops. */
+/** Messages after which the peer says nothing more. */
+const FINAL = new Set(["done", "cancel", "error"]);
+
+/** Items in arrival order. Fails once the link stops. */
 class Inbox<T> {
     private items: T[] = [];
     private waiting?: {
@@ -73,6 +92,7 @@ class Inbox<T> {
     push(item: T): void {
         // Nothing that arrives after a failure counts.
         if (this.error) return;
+
         const waiting = this.waiting;
         this.waiting = undefined;
         if (waiting) waiting.resolve(item);
@@ -85,9 +105,16 @@ class Inbox<T> {
         this.waiting = undefined;
     }
 
+    /** Fails at once, dropping what has arrived. */
+    abort(error: Error): void {
+        this.items = [];
+        this.fail(error);
+    }
+
     /** The next item, if it has already arrived and `take` wants it. */
     pollIf(take: (item: T) => boolean): T | undefined {
         if (this.items.length > 0 && take(this.items[0])) return this.items.shift();
+
         return undefined;
     }
 
@@ -95,6 +122,7 @@ class Inbox<T> {
     poll(): T | undefined {
         if (this.items.length > 0) return this.items.shift();
         if (this.error) throw this.error;
+
         return undefined;
     }
 
@@ -102,6 +130,7 @@ class Inbox<T> {
     async next(timeoutMs?: number, what = ""): Promise<T> {
         const item = this.poll();
         if (item !== undefined) return item;
+
         return new Promise((resolve, reject) => {
             const timer =
                 timeoutMs === undefined
@@ -109,12 +138,7 @@ class Inbox<T> {
                     : unref(
                           setTimeout(() => {
                               this.waiting = undefined;
-                              reject(
-                                  new TransferFailure(`Timed out: ${what}`, {
-                                      code: "timeout",
-                                      message: what,
-                                  }),
-                              );
+                              reject(timedOut(what));
                           }, timeoutMs),
                       );
             const settled =
@@ -138,6 +162,7 @@ export class Peer<Out extends PeerMessage, In extends PeerMessage> {
     private inbox = new Inbox<Incoming<In>>();
     private decoder: FrameDecoder<In>;
     private gone = false;
+    private queued = 0;
 
     static sender(link: Link, abort: AbortSignal): SenderPeer {
         return new Peer<SenderMessage, ReceiverMessage>(link, abort, Role.Sender);
@@ -153,18 +178,16 @@ export class Peer<Out extends PeerMessage, In extends PeerMessage> {
         private role: Role,
     ) {
         this.decoder = new FrameDecoder(role === Role.Sender ? Role.Receiver : Role.Sender);
-        this.stopped = new Promise<never>((_, reject) => {
-            link.disconnected.catch(reject);
-            const aborted = () => reject(new DOMException("Aborted", "AbortError"));
-            if (abort.aborted) aborted();
-            else abort.addEventListener("abort", aborted, { once: true });
-        });
+        this.stopped = Promise.race([link.disconnected, untilAborted(abort)]);
         link.disconnected.catch(() => (this.gone = true));
         this.stopped.catch((error) => this.inbox.fail(error));
 
-        link.controlChannel.onmessage = (ev: MessageEvent<ArrayBuffer>) => {
-            this.decoder.push(new Uint8Array(ev.data));
+        // A text message, which `binaryType` leaves alone, is a protocol error.
+        link.controlChannel.onmessage = (ev: MessageEvent<unknown>) => {
             try {
+                if (!(ev.data instanceof ArrayBuffer)) throw new Error("a text message");
+
+                this.decoder.push(new Uint8Array(ev.data));
                 for (let m = this.decoder.next(); m; m = this.decoder.next()) {
                     this.inbox.push(m);
                 }
@@ -172,7 +195,16 @@ export class Peer<Out extends PeerMessage, In extends PeerMessage> {
                 this.inbox.fail(protocolError(messageOf(err)));
             }
         };
-        link.dataChannel.onmessage = (ev: MessageEvent<ArrayBuffer>) => {
+        link.dataChannel.onmessage = (ev: MessageEvent<unknown>) => {
+            if (!(ev.data instanceof ArrayBuffer)) {
+                return this.inbox.abort(protocolError("a text message"));
+            }
+
+            this.queued += ev.data.byteLength;
+            if (this.queued > MAX_QUEUED_BYTES) {
+                return this.inbox.abort(protocolError("the sender sent past the window"));
+            }
+
             if (ev.data.byteLength > 0) this.inbox.push(new Uint8Array(ev.data));
         };
     }
@@ -181,7 +213,7 @@ export class Peer<Out extends PeerMessage, In extends PeerMessage> {
         this.sendFrame(encodeFrame(message, this.role));
     }
 
-    /** Frames go out in message-sized slices; the peer reassembles them. */
+    /** Frames go out in message-sized slices, which the peer reassembles. */
     sendFrame(frame: Bytes): void {
         for (let offset = 0; offset < frame.length; offset += MAX_MESSAGE_BYTES) {
             this.link.controlChannel.send(frame.subarray(offset, offset + MAX_MESSAGE_BYTES));
@@ -189,44 +221,33 @@ export class Peer<Out extends PeerMessage, In extends PeerMessage> {
     }
 
     /** The next message or data chunk. */
-    receive(timeoutMs?: number, what?: string): Promise<Incoming<In>> {
-        return this.inbox.next(timeoutMs, what);
+    async receive(timeoutMs?: number, what?: string): Promise<Incoming<In>> {
+        return this.taken(await this.inbox.next(timeoutMs, what));
     }
 
-    /** The next message; data is not allowed here. */
+    /** The next message. Data is not allowed here. */
     async next(timeoutMs?: number, what?: string): Promise<In> {
         return message(await this.inbox.next(timeoutMs, what));
     }
 
     /** A data chunk that has already arrived, if it is next. */
     pollData(): Uint8Array | undefined {
-        return this.inbox.pollIf((item) => item instanceof Uint8Array) as Uint8Array | undefined;
+        const item = this.inbox.pollIf((item) => item instanceof Uint8Array);
+
+        return item && (this.taken(item) as Uint8Array);
+    }
+
+    private taken<T extends Incoming<In>>(item: T): T {
+        if (item instanceof Uint8Array) this.queued -= item.length;
+
+        return item;
     }
 
     /** A message that has already arrived, if any. */
     poll(): In | undefined {
         const item = this.inbox.poll();
-        return item === undefined ? undefined : message(item);
-    }
 
-    /** Sends our `hello` and checks the peer's; returns the peer's `recv_window`. */
-    async hello(what: string, recvWindow?: number): Promise<number | undefined> {
-        this.send({
-            type: "hello",
-            version: PEER_VERSION,
-            min_version: PEER_MIN_VERSION,
-            features: [],
-            recv_window: recvWindow,
-        });
-        const hello: PeerMessage = await this.next(HELLO_TIMEOUT_MS, what);
-        if (hello.type !== "hello") throw unexpected(hello);
-        if (negotiate(hello.version, hello.min_version) === undefined) {
-            throw new TransferFailure(VERSION_MISMATCH, {
-                code: "version",
-                message: `versions ${PEER_MIN_VERSION} to ${PEER_VERSION} are supported`,
-            });
-        }
-        return hello.recv_window;
+        return item === undefined ? undefined : message(item);
     }
 
     /** Gives the peer a moment to read our last message, until it hangs up or says its last word. */
@@ -238,15 +259,16 @@ export class Peer<Out extends PeerMessage, In extends PeerMessage> {
             }
         };
         const hungUp = this.link.disconnected;
+
         await Promise.race([
-            // A broken or aborted inbox has nothing more to say; wait for the hang-up.
+            // A broken or aborted inbox has nothing more to say, so wait for the hang-up.
             lastWord().catch(() => hungUp),
             hungUp,
             new Promise((resolve) => unref(setTimeout(resolve, GOODBYE_TIMEOUT_MS))),
         ]).catch(() => {});
     }
 
-    /** Runs `flow`; if it fails, tells the peer why, if it should know. */
+    /** Runs `flow`. If it fails, tells the peer why, if it should know. */
     async explained<T>(flow: () => Promise<T>): Promise<T> {
         try {
             return await flow();
@@ -260,6 +282,7 @@ export class Peer<Out extends PeerMessage, In extends PeerMessage> {
                     // The channel is gone too.
                 }
             }
+
             throw err;
         }
     }
@@ -269,6 +292,7 @@ export class Peer<Out extends PeerMessage, In extends PeerMessage> {
         if (err instanceof TransferFailure) {
             return err.report && { type: "error", ...err.report };
         }
+
         // A local failure, such as a file that cannot be read or written.
         return { type: "error", code: "io", message: messageOf(err) };
     }
@@ -277,30 +301,48 @@ export class Peer<Out extends PeerMessage, In extends PeerMessage> {
 export type SenderPeer = Peer<SenderMessage, ReceiverMessage>;
 export type ReceiverPeer = Peer<ReceiverMessage, SenderMessage>;
 
-const FINAL = new Set(["done", "reject", "cancel", "error"]);
-
 function message<In>(item: Incoming<In>): In {
     if (item instanceof Uint8Array) {
         throw protocolError("data arrived outside of a transfer");
     }
+
     return item;
 }
 
-/** The `transferring` event for the top-level entries and the bytes of each already present. */
-export function transferring(tops: TopEntry[], present: number[]): TransferEvent {
+/** The `transferring` event for `offer`, once `files` are accepted. */
+export function transferring(offer: Offer, entries: Entry[], files: AcceptedFile[]): TransferEvent {
+    const present = presentBytes(offer, entries, files);
+
     return {
         type: "transferring",
-        entries: tops.map((top, i) => ({
-            name: top.name,
-            sizeBytes: top.size,
+        entries: offer.entries.map((node, i) => ({
+            name: node.name,
+            sizeBytes: nodeSize(node),
             skipBytes: present[i],
-            isDir: top.dir,
+            isDir: node.kind === "dir",
         })),
     };
 }
 
-/** Browsers return a number; Node returns a Timeout that would otherwise hold the test runner open. */
+/** Emits how `link` connects, once known. Cosmetic, so a failure is ignored. */
+export function announceConnectionType(link: Link, emit: TransferListener): void {
+    getConnectionType(link.pc)
+        .then((kind) => emit({ type: "connectionType", kind }))
+        .catch(() => {});
+}
+
+/** Rejects once `abort` fires. */
+export function untilAborted(abort: AbortSignal): Promise<never> {
+    return new Promise((_, reject) => {
+        const aborted = () => reject(new DOMException("Aborted", "AbortError"));
+        if (abort.aborted) aborted();
+        else abort.addEventListener("abort", aborted, { once: true });
+    });
+}
+
+/** Browsers return a number. Node returns a Timeout that would otherwise hold the test runner open. */
 export function unref<T>(timer: T): T {
     (timer as { unref?: () => void }).unref?.();
+
     return timer;
 }

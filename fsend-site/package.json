@@ -1,6 +1,6 @@
 {
   "name": "fsend-site",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Peer-to-peer file transfer in the browser",
   "private": true,
   "type": "module",
@@ -17,22 +17,22 @@
   },
   "license": "CC-BY-NC-4.0",
   "devDependencies": {
-    "@playwright/test": "^1.65.1",
+    "@playwright/test": "^1.66.0",
     "@tailwindcss/vite": "^4.3.5",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
-    "prettier": "^3.10.1",
+    "prettier": "^3.10.2",
     "solid-devtools": "^0.34.5",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
-    "vite": "^8.3.8",
-    "vite-plugin-solid": "^2.11.16"
+    "vite": "^8.4.2",
+    "vite-plugin-solid": "^2.11.17"
   },
   "dependencies": {
     "@solidjs/meta": "^0.29.8",
     "@solidjs/router": "^1.0.3",
     "qrcode-generator": "^2.0.4",
-    "solid-icons": "^1.2.0",
-    "solid-js": "^1.9.19"
+    "solid-icons": "^2.0.0",
+    "solid-js": "^1.9.21"
   }
 }

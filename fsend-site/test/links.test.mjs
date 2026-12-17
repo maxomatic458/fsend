@@ -12,14 +12,19 @@ import {
     inRoot,
 } from "./harness/index.mjs";
 
-const { createReceiveSession, createRoot, runSend } = await import("./.build/app.mjs");
+const { codeOf, createReceiveSession, createRoot, runSend } = await import("./.build/app.mjs");
 
-beforeEach(() => installBrowserEnv({ latencyMs: 0 }));
+beforeEach(() => installBrowserEnv());
 afterEach(() => resetBrowserEnv());
+
+/** The code of a share link. */
+const LINKED = "K7Q29XMV4P";
+/** A well-formed code that no sender holds. */
+const UNKNOWN = "ZZZZ000000";
 
 const withSession = (body) => inRoot(createRoot, createReceiveSession, body);
 
-/** A sender of one small file; returns its code and recorder. */
+/** A sender of one small file, with its code and recorder. */
 async function sender() {
     const send = makeRecorder();
     const done = runSend(
@@ -28,6 +33,7 @@ async function sender() {
         new AbortController().signal,
     );
     const code = await waitFor(() => send.record.code, { label: "share code" });
+
     return { code, record: send.record, done };
 }
 
@@ -39,14 +45,6 @@ async function untilOffered(session, code) {
 }
 
 describe("share links on an open receive page", () => {
-    test("a link fills in its code", async () => {
-        await withSession(async (session) => {
-            session.openLink("K7Q29XMV4P");
-            assert.equal(session.code(), "K7Q29XMV4P");
-            assert.equal(session.state(), "input");
-        });
-    });
-
     test("a link after a finished transfer starts over", async () => {
         await withSession(async (session) => {
             const first = await sender();
@@ -57,23 +55,23 @@ describe("share links on an open receive page", () => {
             });
             await first.done;
 
-            session.openLink("K7Q29XMV4P");
+            session.openLink(LINKED);
             assert.equal(session.state(), "input");
-            assert.equal(session.code(), "K7Q29XMV4P");
+            assert.equal(session.code(), LINKED);
             assert.equal(session.pendingLink(), null);
         });
     });
 
     test("a link after a failed transfer starts over", async () => {
         await withSession(async (session) => {
-            session.openLink("ZZZZ000000");
+            session.openLink(UNKNOWN);
             session.start();
             await waitFor(() => session.state() === "error", { label: "the error" });
 
-            session.openLink("K7Q29XMV4P");
+            session.openLink(LINKED);
             assert.equal(session.state(), "input");
             assert.equal(session.error(), "");
-            assert.equal(session.code(), "K7Q29XMV4P");
+            assert.equal(session.code(), LINKED);
         });
     });
 
@@ -82,8 +80,8 @@ describe("share links on an open receive page", () => {
             const first = await sender();
             await untilOffered(session, first.code);
 
-            session.openLink("K7Q29XMV4P");
-            assert.equal(session.pendingLink(), "K7Q29XMV4P");
+            session.openLink(LINKED);
+            assert.equal(session.pendingLink(), LINKED);
             assert.equal(session.state(), "offered");
             assert.equal(session.code(), first.code);
 
@@ -103,17 +101,26 @@ describe("share links on an open receive page", () => {
             const first = await sender();
             await untilOffered(session, first.code);
 
-            session.openLink("K7Q29XMV4P");
+            session.openLink(LINKED);
             session.switchToLink();
             assert.equal(session.state(), "input");
-            assert.equal(session.code(), "K7Q29XMV4P");
+            assert.equal(session.code(), LINKED);
 
             await first.done;
-            assert.match(first.record.error ?? "", /cancelled/);
+            // Nothing connected yet, so the sender only learns the receiver left.
+            assert.match(first.record.error ?? "", /The other side left/);
             // The cancelled attempt says nothing more.
             await sleep(50);
             assert.equal(session.state(), "input");
             assert.equal(session.error(), "");
         });
     });
+});
+
+test("a pasted share link gives its code, anything else stays as it is", () => {
+    const served = "0N1CY4G0NGX5ZPW2QQG9RTU6";
+    assert.equal(codeOf(`https://fsend.sh/receive#${LINKED}`), LINKED);
+    assert.equal(codeOf(` http://localhost:3000/receive#${served}\n`), served);
+    assert.equal(codeOf(LINKED), LINKED);
+    assert.equal(codeOf("k7q2"), "k7q2");
 });

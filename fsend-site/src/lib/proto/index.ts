@@ -1,19 +1,21 @@
 import init, * as wasm from "./pkg/fsend_proto_wasm";
 import type {
     AcceptedFile,
+    Algorithm,
     CheckedFile,
     ConflictPolicy,
     Entry,
     Fingerprint,
     Local,
+    Offer,
     PairingError,
     ParsedCode,
     Plan,
+    ServedCode,
     ReceiverMessage,
     Sealed,
     SenderMessage,
     ServerMessage,
-    TopEntry,
 } from "./generated/protocol";
 
 export * from "./generated/protocol";
@@ -21,7 +23,7 @@ export { Role } from "./pkg/fsend_proto_wasm";
 
 let loading: Promise<unknown> | undefined;
 
-/** Loads the wasm module; every other export needs it loaded. */
+/** Loads the wasm module, which every other export needs. */
 export async function loadProto(): Promise<void> {
     // A failed load is tried again next time.
     await (loading ??= init().catch((err) => {
@@ -39,7 +41,16 @@ export const codeLink = (site: string, code: string): string => wasm.codeLink(si
 /** A fresh code for the nameplate the relay assigned, if it is valid. */
 export const newCode = (nameplate: string): string | undefined => wasm.newCode(nameplate);
 
-/** A relay text frame; throws unless it is a valid `ServerMessage`. */
+/** The relay's part of a valid code. */
+export const nameplateOf = (code: string): string => wasm.nameplateOf(code);
+
+/** A fresh key to serve a code under. */
+export const newServeKey = (): string => wasm.newServeKey();
+
+/** The code `key` serves, and the owner that shows the relay. Throws on an invalid key. */
+export const servedCode = (key: string): ServedCode => JSON.parse(wasm.servedCode(key));
+
+/** A relay text frame. Throws unless it is a valid `ServerMessage`. */
 export const parseServerMessage = (text: string): ServerMessage =>
     JSON.parse(wasm.parseServerMessage(text));
 
@@ -49,20 +60,27 @@ const PAIRING_ERRORS: Record<PairingError, string> = {
     invalid_pake: "Pairing failed: the other side sent an invalid key exchange.",
     tampered: "Pairing failed: a message from the other side did not open.",
     malformed: "Pairing failed: the other side sent a malformed message.",
+    too_large: "Pairing failed: a message from the other side was too large.",
     unexpected_signal: "Pairing failed: unexpected message from the other side.",
 };
 
-/** Rethrows the wasm's JSON `PairingError` with a message for the user. */
+/** A failed pairing, with a message for the user. */
+export class PairingFailure extends Error {
+    constructor(readonly code: PairingError) {
+        super(PAIRING_ERRORS[code]);
+    }
+}
+
+/** Rethrows the wasm's JSON `PairingError` as a {@link PairingFailure}. */
 function pairing<T>(call: () => T): T {
     try {
         return call();
     } catch (error) {
-        const code: PairingError = JSON.parse((error as Error).message);
-        throw new Error(PAIRING_ERRORS[code]);
+        throw new PairingFailure(JSON.parse((error as Error).message));
     }
 }
 
-/** SPAKE2 for a code; takes and returns whole relay frames, like {@link Channel}. */
+/** SPAKE2 for a code. Takes and returns whole relay frames, like {@link Channel}. */
 export class Pake {
     private constructor(private inner: wasm.Pake) {}
 
@@ -80,23 +98,30 @@ export class Pake {
     }
 }
 
-/** Seals messages for the peer and opens theirs, in order. */
+/** Seals messages for the peer and opens theirs, in order. A large one takes several frames. */
 export class Channel {
     constructor(private inner: wasm.Channel) {}
 
-    seal(message: Sealed): Bytes {
-        return this.inner.seal(JSON.stringify(message)) as Bytes;
+    seal(message: Sealed): Bytes[] {
+        return this.inner.seal(JSON.stringify(message)) as Bytes[];
     }
 
-    open(frame: Uint8Array): Sealed {
-        return JSON.parse(pairing(() => this.inner.open(frame)));
+    /** The frames of a plaintext from {@link encodeOffer}. */
+    sealPlaintext(plaintext: Uint8Array): Bytes[] {
+        return this.inner.sealPlaintext(plaintext) as Bytes[];
+    }
+
+    /** The message once `frame` completes one. */
+    open(frame: Uint8Array): Sealed | undefined {
+        const message = pairing(() => this.inner.open(frame));
+        return message === undefined ? undefined : JSON.parse(message);
     }
 }
 
 /** A message of either side. */
 export type PeerMessage = SenderMessage | ReceiverMessage;
 
-/** One control frame of `message`; throws unless `from` sends it. */
+/** One control frame of `message`. Throws unless `from` sends it. */
 export const encodeFrame = (message: PeerMessage, from: wasm.Role): Bytes =>
     wasm.encodeFrame(JSON.stringify(message), from) as Bytes;
 
@@ -112,7 +137,7 @@ export class FrameDecoder<M extends PeerMessage> {
         this.inner.push(data);
     }
 
-    /** The next complete message; throws on a malformed frame or a message `from` does not send. */
+    /** The next complete message. Throws on a malformed frame or a message `from` does not send. */
     next(): M | undefined {
         const message = this.inner.nextMessage();
         return message === undefined ? undefined : JSON.parse(message);
@@ -145,44 +170,61 @@ export class BlockDecoder {
         return this.inner.partial();
     }
 
-    /** The file bytes of the next complete block; throws on a malformed one. */
+    /** The file bytes of the next complete block. Throws on a malformed one. */
     next(): Bytes | undefined {
         return this.inner.nextBlock() as Bytes | undefined;
     }
 }
 
-/** Turns counts of data stream bytes into progress per top-level entry, in stream order. */
+/** Turns counts of data stream bytes into progress per accepted file, in stream order. */
 export class Progress {
     private inner: wasm.Progress;
 
-    constructor(entries: Entry[], files: AcceptedFile[], topOf: number[]) {
-        this.inner = new wasm.Progress(
-            JSON.stringify(entries),
-            JSON.stringify(files),
-            Uint32Array.from(topOf),
-        );
+    constructor(entries: Entry[], files: AcceptedFile[]) {
+        this.inner = new wasm.Progress(JSON.stringify(entries), JSON.stringify(files));
     }
 
-    /** The bytes of each top-level entry among the next `n`, as `[entry, bytes]`. */
+    /** The bytes of each file among the next `n`, as `[id, bytes]`. */
     advance(n: number): [number, number][] {
         const flat = this.inner.advance(n);
         const steps: [number, number][] = [];
         for (let i = 0; i < flat.length; i += 2) steps.push([flat[i], flat[i + 1]]);
+
         return steps;
     }
 }
 
-/** The highest protocol version both sides speak. */
-export const negotiate = (version: number, minVersion: number): number | undefined =>
-    wasm.negotiate(version, minVersion);
+/** How each checksum algorithm is named to the user. */
+export const ALGORITHM_NAMES: Record<Algorithm, string> = { sha256: "SHA-256" };
 
-/** Throws unless `entries` follows the offer rules. */
-export const validateOffer = (entries: Entry[]): void =>
-    wasm.validateOffer(JSON.stringify(entries));
+/** Hashes a file's bytes as they come. */
+export class Hasher {
+    private inner: wasm.Hasher;
 
-/** The control frame of an offer of `entries`; throws unless they follow the offer rules. */
-export const encodeOffer = (entries: Entry[]): Bytes =>
-    wasm.encodeOffer(JSON.stringify(entries)) as Bytes;
+    constructor(algorithm: Algorithm) {
+        this.inner = new wasm.Hasher(algorithm);
+    }
+
+    update(data: Uint8Array): void {
+        this.inner.update(data);
+    }
+
+    /** The digest as lowercase hex. The hasher is spent. */
+    finish(): string {
+        return this.inner.finish();
+    }
+}
+
+/** Throws unless `offer` follows the offer rules. */
+export const validateOffer = (offer: Offer): void => wasm.validateOffer(JSON.stringify(offer));
+
+/** The sealed plaintext of `offer`. Throws unless it follows the offer rules. */
+export const encodeOffer = (offer: Offer): Bytes =>
+    wasm.encodeOffer(JSON.stringify(offer)) as Bytes;
+
+/** Every entry of `offer` with its path, each folder before what it holds. An entry's id is its index. */
+export const flattenOffer = (offer: Offer): Entry[] =>
+    JSON.parse(wasm.flattenOffer(JSON.stringify(offer)));
 
 /** Throws unless `files` names files of `entries`, in order, with offsets within them. */
 export const checkAccept = (entries: Entry[], files: AcceptedFile[]): void =>
@@ -217,11 +259,3 @@ export const planReceive = (entries: Entry[], local: Local[], verified: number[]
 /** The files to accept under `policy`. */
 export const acceptPlan = (plan: Plan, policy: ConflictPolicy): AcceptedFile[] =>
     JSON.parse(wasm.acceptPlan(JSON.stringify(plan), JSON.stringify(policy)));
-
-/** The top-level entries of a valid offer, and the index of the one each entry lies in. */
-export const topEntries = (entries: Entry[]): [TopEntry[], number[]] =>
-    JSON.parse(wasm.topEntries(JSON.stringify(entries)));
-
-/** Bytes of each top-level entry already present once `files` are accepted. */
-export const presentBytes = (entries: Entry[], files: AcceptedFile[]): number[] =>
-    JSON.parse(wasm.presentBytes(JSON.stringify(entries), JSON.stringify(files)));

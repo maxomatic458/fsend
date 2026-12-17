@@ -10,6 +10,11 @@ import { createWindowDropTarget } from "../primitives/createWindowDropTarget";
 import { Logo } from "../components/Logo";
 import { Ext, LINK_CLASS } from "../components/Ext";
 
+const PRODUCT_HUNT_URL =
+    "https://www.producthunt.com/products/fsend-sh/reviews/new?utm_source=badge-product_review&utm_medium=badge";
+const PRODUCT_HUNT_BADGE =
+    "https://api.producthunt.com/widgets/embed-image/v1/product_review.svg?product_id=1293275&theme=";
+
 // Functions, so their JSX is built inside the component.
 const STEPS = [
     {
@@ -44,7 +49,7 @@ const FAQ_ITEMS = [
         q: "Is there a file size limit?",
         a: () => (
             <>
-                No — files stream straight from one device to the other, so you're limited only by
+                No. Files stream straight from one device to the other, so you're limited only by
                 your connection and the receiver's free disk space or memory (depending on the
                 browser).
             </>
@@ -52,14 +57,14 @@ const FAQ_ITEMS = [
     },
     {
         q: "Do both sides need to be online?",
-        a: () => <>Yes — both tabs have to stay open until the transfer finishes.</>,
+        a: () => <>Yes. Both tabs have to stay open until the transfer finishes.</>,
     },
     {
         q: "Can fsend see my files?",
         a: () => (
             <>
-                No — fsend uses end-to-end encrypted <Ext href={MDN_WEBRTC}>WebRTC</Ext> data
-                channels. File data never touches our servers.
+                No. Files and metadata go straight between the two devices over end-to-end encrypted{" "}
+                <Ext href={MDN_WEBRTC}>WebRTC</Ext> data channels.
             </>
         ),
     },
@@ -68,8 +73,8 @@ const FAQ_ITEMS = [
         a: () => (
             <>
                 Any browser with <Ext href={MDN_WEBRTC}>WebRTC</Ext>. Chrome, Edge and Opera can
-                directly save files to disk and seamlessly resume transfers. Firefox and Safari need
-                to save them to browser storage first.
+                save files straight to disk and resume transfers there. Firefox and Safari save them
+                to browser storage first.
             </>
         ),
     },
@@ -77,7 +82,7 @@ const FAQ_ITEMS = [
         q: "Can I use it outside the browser?",
         a: () => (
             <>
-                Yes — fsend is available as a command-line tool. You can find the installation
+                Yes, fsend is also available as a command-line tool. You can find the installation
                 instructions on the{" "}
                 <A href="/download" class={LINK_CLASS}>
                     download page
@@ -90,13 +95,13 @@ const FAQ_ITEMS = [
         q: "Is it free?",
         a: () => (
             <>
-                Yes — free and open source. The code is on <Ext href={GITHUB_URL}>GitHub</Ext>.
+                Yes, it's free and open source. The code is on <Ext href={GITHUB_URL}>GitHub</Ext>.
             </>
         ),
     },
 ];
 
-function HeroLink(props: { href: string; theme: string; lifted: boolean; children: JSX.Element }) {
+function HeroLink(props: { href: string; theme: string; lifted?: boolean; children: JSX.Element }) {
     return (
         <A
             href={props.href}
@@ -116,6 +121,21 @@ function HeroLink(props: { href: string; theme: string; lifted: boolean; childre
     );
 }
 
+/** The Product Hunt badge drawn for one site theme, shown only in it. */
+function ProductHuntBadge(props: { theme: "light" | "dark"; class: string }) {
+    return (
+        <img
+            class={props.class}
+            src={`${PRODUCT_HUNT_BADGE}${props.theme}`}
+            alt="fsend.sh - peer to peer filesharing in your browser | Product Hunt"
+            loading="lazy"
+            style="width: 250px; height: 54px;"
+            width="250"
+            height="54"
+        />
+    );
+}
+
 function Eyebrow(props: { children: string }) {
     return (
         <div class="font-mono text-xs tracking-[0.14em] uppercase text-ink-dim">
@@ -129,6 +149,7 @@ export function HomePage() {
     // Known only in the browser, so the prerendered page shows no notice.
     const [memoryOnly, setMemoryOnly] = createSignal(false);
     onMount(async () => setMemoryOnly(!(await canStoreTransfers())));
+
     const [isProcessing, setIsProcessing] = createSignal(false);
 
     const isDragging = createWindowDropTarget(async (data) => {
@@ -146,7 +167,7 @@ export function HomePage() {
 
     return (
         <div class="flex-1">
-            <Title>fsend — Free P2P File Transfer in Your Browser</Title>
+            <Title>fsend - Free P2P File Transfer in Your Browser</Title>
             <Meta
                 name="description"
                 content="Send files of any size directly between devices, peer-to-peer over WebRTC. End-to-end encrypted, no uploads, no accounts, no size limits. Free and open source."
@@ -174,9 +195,9 @@ export function HomePage() {
 
                 <div class="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 mt-4 font-mono text-[12.5px] text-ink-dim">
                     <span>No File Size Limits</span>
-                    <span class="text-ink-faint">·</span>
+                    <span class="text-ink-faint">&middot;</span>
                     <span>End-to-End Encrypted</span>
-                    <span class="text-ink-faint">·</span>
+                    <span class="text-ink-faint">&middot;</span>
                     <span>Free</span>
                 </div>
 
@@ -195,7 +216,7 @@ export function HomePage() {
                         {isDragging() ? "Drop to Send" : "Send Files"}
                     </HeroLink>
 
-                    <HeroLink href="/receive" theme="theme-azure" lifted={false}>
+                    <HeroLink href="/receive" theme="theme-azure">
                         <FiDownload class="inline-block w-5 h-5 mr-2 -mt-1" aria-hidden="true" />
                         Receive Files
                     </HeroLink>
@@ -205,29 +226,9 @@ export function HomePage() {
                     </p>
                 </div>
 
-                <a
-                    class="mt-8 inline-block"
-                    href="https://www.producthunt.com/products/fsend-sh/reviews/new?utm_source=badge-product_review&utm_medium=badge"
-                    target="_blank"
-                >
-                    <img
-                        class="dark:hidden"
-                        src="https://api.producthunt.com/widgets/embed-image/v1/product_review.svg?product_id=1293275&theme=light"
-                        alt="fsend.sh - peer to peer filesharing in your browser | Product Hunt"
-                        loading="lazy"
-                        style="width: 250px; height: 54px;"
-                        width="250"
-                        height="54"
-                    />
-                    <img
-                        class="hidden dark:block"
-                        src="https://api.producthunt.com/widgets/embed-image/v1/product_review.svg?product_id=1293275&theme=dark"
-                        alt="fsend.sh - peer to peer filesharing in your browser | Product Hunt"
-                        loading="lazy"
-                        style="width: 250px; height: 54px;"
-                        width="250"
-                        height="54"
-                    />
+                <a class="mt-8 inline-block" href={PRODUCT_HUNT_URL} target="_blank">
+                    <ProductHuntBadge theme="light" class="dark:hidden" />
+                    <ProductHuntBadge theme="dark" class="hidden dark:block" />
                 </a>
 
                 <a

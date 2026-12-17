@@ -1,10 +1,13 @@
 import { test, describe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 
 import {
     installBrowserEnv,
     resetBrowserEnv,
     MemoryDirectoryHandle,
+    assertFiles,
+    getBeacons,
     getDownloads,
     makeEntries,
     expectedSnapshot,
@@ -14,6 +17,10 @@ import {
     jsonFrame,
     sleep,
     unzip,
+    setIceServers,
+    receive,
+    mistyped,
+    workers,
 } from "./harness/index.mjs";
 import { ice, sctpLimits } from "./harness/webrtc.mjs";
 import { reopening, storageLimit } from "./harness/fs-access.mjs";
@@ -24,50 +31,44 @@ const {
     runReceive,
     createFolderSink,
     createZipSink,
+    encodeBlock,
     encodeFrame,
     Role,
+    MAX_BLOCK_BYTES,
     MAX_DATA_MESSAGE_BYTES,
+    STATS_URL,
 } = await import("./.build/app.mjs");
+
+const MIB = 1024 * 1024;
+/** Where interrupted 2 MB downloads are cut: past the first block, so some of it is on disk. */
+const CUT_AFTER = 1_300_000;
 
 let peerConnections;
 
 beforeEach(() => {
-    peerConnections = installBrowserEnv({ latencyMs: 0 });
+    peerConnections = installBrowserEnv();
 });
 afterEach(() => resetBrowserEnv());
 
-/** Assert two snapshots have identical paths and bytes. */
-function assertFiles(actual, expected) {
-    assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort(), "file paths differ");
-    for (const path of Object.keys(expected)) {
-        assert.deepEqual(
-            Array.from(actual[path]),
-            Array.from(expected[path]),
-            `contents differ for ${path}`,
-        );
-    }
-}
-
-/**
- * Starts a transfer of the entries `spec` describes; a test steps in before
- * awaiting `senderDone` and `receiverDone`.
- */
+/** Starts a transfer of the entries `spec` describes, for a test to step in before it ends. */
 async function start(
     spec,
     {
         mode = "file",
         policy = "skip",
         sink = createFolderSink(new MemoryDirectoryHandle()),
-        options,
+        recvOptions,
         sendSignal = new AbortController().signal,
         recvSignal = new AbortController().signal,
         recv = makeRecorder(),
+        sendOptions,
     } = {},
 ) {
     const send = makeRecorder();
-    const senderDone = runSend(makeEntries(spec, mode), send.emit, sendSignal);
+    const senderDone = runSend(makeEntries(spec, mode), send.emit, sendSignal, sendOptions);
     const code = await waitFor(() => send.record.code, { label: "share code" });
-    const receiverDone = runReceive(code, sink, policy, recv.emit, recvSignal, options);
+    const receiverDone = runReceive(code, sink, policy, recv.emit, recvSignal, recvOptions);
+
     return { send, recv, senderDone, receiverDone };
 }
 
@@ -78,7 +79,22 @@ async function transfer(spec, { dir, ...opts } = {}) {
         ...opts,
     });
     await Promise.all([senderDone, receiverDone]);
+
     return { dirHandle, send: send.record, recv: recv.record };
+}
+
+/**
+ * Starts a transfer and cuts the sender off once the receiver has more than
+ * `after` bytes, as if its tab closed. Resolves when the receiver gives up.
+ */
+async function cutOff(spec, after, opts) {
+    const { recv, senderDone, receiverDone } = await start(spec, opts);
+    await waitFor(() => recv.record.progress > after, { label: "partial download" });
+    peerConnections.at(-2).simulateAbruptDisconnect();
+    void senderDone.catch(() => {});
+    await receiverDone;
+
+    return recv.record;
 }
 
 /** Many small files around one larger than a block, in nested folders. */
@@ -87,6 +103,7 @@ function manyFiles() {
         Object.fromEntries(
             Array.from({ length: 150 }, (_, i) => [`f${i}.bin`, bytes(i * 37, seed + i)]),
         );
+
     return {
         a: small(1000),
         "big.bin": bytes(1_500_000, 7),
@@ -97,8 +114,10 @@ function manyFiles() {
 describe("many small files", () => {
     test("arrive intact in a folder", async () => {
         const spec = manyFiles();
-        const { dirHandle, recv } = await transfer(spec);
+        const { dirHandle, send, recv } = await transfer(spec);
+        assert.equal(send.error, null);
         assert.equal(recv.error, null);
+        assert.ok(send.complete && recv.complete, "both sides complete");
         assertFiles(dirHandle.snapshot(), expectedSnapshot(spec));
     });
 
@@ -128,33 +147,6 @@ describe("many small files", () => {
 });
 
 describe("complete transfers (File System Access API)", () => {
-    test("a single file arrives byte-for-byte", async () => {
-        const spec = { "hello.txt": bytes(1000, 7) };
-        const { dirHandle, send, recv } = await transfer(spec);
-
-        assert.equal(send.error, null);
-        assert.equal(recv.error, null);
-        assert.ok(send.complete, "sender should complete");
-        assert.ok(recv.complete, "receiver should complete");
-        assertFiles(dirHandle.snapshot(), expectedSnapshot(spec));
-    });
-
-    test("several files and a nested folder keep their structure", async () => {
-        const spec = {
-            "top.bin": bytes(5000, 11),
-            "notes.txt": bytes(120, 12),
-            project: {
-                "readme.md": bytes(800, 13),
-                src: { "main.rs": bytes(4096, 14), "lib.rs": bytes(2048, 15) },
-            },
-        };
-        const { dirHandle, send, recv } = await transfer(spec);
-
-        assert.equal(send.error, null);
-        assert.equal(recv.error, null);
-        assertFiles(dirHandle.snapshot(), expectedSnapshot(spec));
-    });
-
     test("files chosen through picker handles transfer identically", async () => {
         const spec = {
             "picked.bin": bytes(3000, 21),
@@ -164,20 +156,11 @@ describe("complete transfers (File System Access API)", () => {
         assertFiles(dirHandle.snapshot(), expectedSnapshot(spec));
     });
 
-    test("a file larger than the send buffer still completes", async () => {
-        // Comfortably past MAX_BUFFERED_BYTES so the backpressure path is exercised.
-        const spec = { "big.bin": bytes(3_000_000, 31) };
-        const { dirHandle, send, recv } = await transfer(spec);
-
-        assert.equal(send.error, null);
-        assert.equal(recv.error, null);
-        assert.equal(recv.progress, 3_000_000, "receiver progress should match size");
-        assertFiles(dirHandle.snapshot(), expectedSnapshot(spec));
-    });
-
-    test("an empty file is created", async () => {
+    test("a lone empty file is created", async () => {
+        // No data block ever arrives, so completion cannot wait for one.
         const spec = { "empty.txt": bytes(0) };
-        const { dirHandle } = await transfer(spec);
+        const { dirHandle, recv } = await transfer(spec);
+        assert.equal(recv.complete, true);
         assert.deepEqual(Object.keys(dirHandle.snapshot()), ["empty.txt"]);
     });
 
@@ -206,8 +189,62 @@ describe("complete transfers (File System Access API)", () => {
             send.emit,
             new AbortController().signal,
         );
-        assert.match(send.record.error ?? "", /offered twice/);
+        assert.match(send.record.error ?? "", /taken in its directory/);
         assert.equal(send.record.code, null, "no code is handed out");
+    });
+});
+
+describe("the offer", () => {
+    test("arrives before the peers connect, sorted by name at every level", async () => {
+        const spec = { "b.txt": bytes(3, 1), a: { "z.bin": bytes(2, 2), "m.bin": bytes(1, 3) } };
+        let connections;
+        const recv = makeRecorder({
+            onOffered: (e) => {
+                connections = peerConnections.length;
+                e.accept();
+            },
+        });
+        const { senderDone, receiverDone } = await start(spec, { recv });
+        await Promise.all([senderDone, receiverDone]);
+
+        assert.ok(connections <= 1, "at most the sender has prepared its connection");
+        assert.deepEqual(recv.record.offered, {
+            entries: [
+                {
+                    kind: "dir",
+                    name: "a",
+                    entries: [
+                        { kind: "file", name: "m.bin", size: 1 },
+                        { kind: "file", name: "z.bin", size: 2 },
+                    ],
+                },
+                { kind: "file", name: "b.txt", size: 3 },
+            ],
+        });
+        assert.equal(recv.record.complete, true);
+    });
+
+    test("declining it connects nothing and tells the sender", async () => {
+        const recv = makeRecorder({ onOffered: (e) => e.reject() });
+        const { send, senderDone, receiverDone } = await start({ "a.bin": bytes(10, 4) }, { recv });
+        await Promise.all([senderDone, receiverDone]);
+
+        assert.ok(peerConnections.length <= 1, "only the sender prepared a connection");
+        // Not just that the peer vanished.
+        assert.match(send.record.error ?? "", /rejected/);
+        assert.equal(send.record.complete, false);
+        assert.match(recv.record.error ?? "", /rejected/);
+    });
+
+    test("one larger than a relay frame arrives whole", async () => {
+        // Names that hardly compress, so the sealed offer spans many frames.
+        const names = Array.from({ length: 3000 }, (_, i) =>
+            Array.from(bytes(12, i + 1), (b) => b.toString(16).padStart(2, "0")).join(""),
+        );
+        const spec = { d: Object.fromEntries(names.map((name, i) => [name, bytes(1, i)])) };
+        const { dirHandle, recv } = await transfer(spec);
+        assert.equal(recv.complete, true);
+        assertFiles(dirHandle.snapshot(), expectedSnapshot(spec));
     });
 });
 
@@ -217,6 +254,7 @@ describe("complete transfers (fallback, no File System Access API)", () => {
             sink: createZipSink(),
         });
         await Promise.all([senderDone, receiverDone]);
+
         return { send: send.record, recv: recv.record };
     }
 
@@ -258,8 +296,8 @@ describe("complete transfers (fallback, no File System Access API)", () => {
 
 describe("browser storage (OPFS)", () => {
     /**
-     * fsend's storage below a fresh origin, with `quota` bytes; `persisted`
-     * is the quota once the user lets fsend keep its data, if they do, or
+     * fsend's storage below a fresh origin, with `quota` bytes. `persisted` is
+     * the quota once the user lets fsend keep its data, if they do, or
      * "unanswered" when they never decide.
      */
     const openStorage = (origin = new MemoryDirectoryHandle(), quota = 1e9, persisted) =>
@@ -269,28 +307,30 @@ describe("browser storage (OPFS)", () => {
                 if (persisted === "unanswered") return new Promise(() => {});
                 if (persisted === undefined) return false;
                 quota = persisted;
+
                 return true;
             },
         });
 
     /** One transfer of `spec` into `storage`, as the receive page runs it. */
-    async function staged(storage, spec, { cutAfter, options } = {}) {
+    async function staged(storage, spec, recvOptions) {
         const { send, recv, senderDone, receiverDone } = await start(spec, {
             sink: createFolderSink(storage.incoming, storage),
             policy: "replace",
-            options,
+            recvOptions,
         });
-        if (cutAfter !== undefined) {
-            await waitFor(() => recv.record.progress > cutAfter, {
-                label: "partial download",
-            });
-            peerConnections.at(-2).simulateAbruptDisconnect();
-            void senderDone.catch(() => {});
-            await receiverDone;
-        } else {
-            await Promise.all([senderDone, receiverDone]);
-        }
+        await Promise.all([senderDone, receiverDone]);
+
         return { send: send.record, recv: recv.record };
+    }
+
+    /** A first attempt into `storage` that the sender abandons partway. */
+    async function interrupted(storage, spec) {
+        const recv = await cutOff(spec, CUT_AFTER, {
+            sink: createFolderSink(storage.incoming, storage),
+            policy: "replace",
+        });
+        assert.ok(recv.error, "the first attempt fails");
     }
 
     test("several files are zipped from storage without a copy", async () => {
@@ -319,8 +359,7 @@ describe("browser storage (OPFS)", () => {
             "b.bin": bytes(1_500_000, 192),
             "c.bin": bytes(400_000, 193),
         };
-        const first = await staged(storage, spec, { cutAfter: 1_300_000 });
-        assert.ok(first.recv.error, "the first attempt fails");
+        await interrupted(storage, spec);
 
         // Complete and resumed files were not checksummed as they arrived.
         const { recv } = await staged(storage, spec);
@@ -346,29 +385,22 @@ describe("browser storage (OPFS)", () => {
         // Reopening copies the file, which can outlast the sender's wait for acks.
         const storage = await openStorage();
         const spec = { "movie.bin": bytes(2_000_000, 183) };
-        const first = await staged(storage, spec, { cutAfter: 1_300_000 });
-        assert.ok(first.recv.error, "the first attempt fails");
+        await interrupted(storage, spec);
 
         reopening.ms = 300;
-        try {
-            const { send, recv } = await staged(storage, spec);
-            assert.equal(recv.error, null);
-            assert.ok(reopening.doneAt > 0, "the partial file was reopened");
-            assert.ok(
-                reopening.doneAt <= send.at.transferring,
-                "reopened before the sender was accepted",
-            );
-        } finally {
-            reopening.ms = 0;
-            reopening.doneAt = 0;
-        }
+        const { send, recv } = await staged(storage, spec);
+        assert.equal(recv.error, null);
+        assert.ok(reopening.doneAt > 0, "the partial file was reopened");
+        assert.ok(
+            reopening.doneAt <= send.at.transferring,
+            "reopened before the sender was accepted",
+        );
     });
 
     test("an interrupted transfer resumes from storage", async () => {
         const storage = await openStorage();
         const spec = { "movie.bin": bytes(2_000_000, 184) };
-        const first = await staged(storage, spec, { cutAfter: 1_300_000 });
-        assert.ok(first.recv.error, "the first attempt fails");
+        await interrupted(storage, spec);
         const partial = storage.incoming.snapshot()["movie.bin"].length;
         assert.ok(partial > 0 && partial < 2_000_000, `${partial} bytes kept`);
 
@@ -419,9 +451,7 @@ describe("browser storage (OPFS)", () => {
         test(`a transfer without room is held in memory when ${why}`, async () => {
             const storage = await openStorage(undefined, 1000, persisted);
             const spec = { "big.bin": bytes(5000, 190) };
-            const { recv } = await staged(storage, spec, {
-                options: { fallback: createZipSink, skipAsking },
-            });
+            const { recv } = await staged(storage, spec, { fallback: createZipSink, skipAsking });
             assert.equal(recv.error, null);
             assert.ok(recv.states.includes("askingStorage"));
             assert.ok(recv.states.includes("heldInMemory"));
@@ -446,23 +476,17 @@ describe("browser storage (OPFS)", () => {
         // Chromium in a private window reports 10 GiB, then stops at about 4 GiB.
         const storage = await openStorage();
         storageLimit.left = 3000;
-        try {
-            const { send, recv } = await staged(storage, {
-                "big.bin": bytes(5000, 188),
-            });
-            assert.match(
-                recv.error ?? "",
-                /Browser storage ran out.*Clear the browser storage, or choose Download as Zip/,
-            );
-            assert.match(send.error ?? "", /The other side failed/);
-        } finally {
-            storageLimit.left = Infinity;
-        }
+        const { send, recv } = await staged(storage, { "big.bin": bytes(5000, 188) });
+        assert.match(
+            recv.error ?? "",
+            /Browser storage ran out.*Clear the browser storage, or choose Download as Zip/,
+        );
+        assert.match(send.error ?? "", /The other side failed/);
     });
 
     test("clearing removes everything kept", async () => {
         const storage = await openStorage();
-        await staged(storage, { "a.bin": bytes(100, 188) }, {});
+        await staged(storage, { "a.bin": bytes(100, 188) });
         assert.ok((await storage.usage()) > 0);
         await storage.clear();
         assert.equal(await storage.usage(), 0);
@@ -479,25 +503,20 @@ describe("browser storage (OPFS)", () => {
 });
 
 describe("interrupted transfers", () => {
-    /** One attempt in which the peers get on as `outcome` says; `then` runs once both are trying. */
+    /** One attempt in which the peers get on as `outcome` says, running `then` once both try. */
     async function attempt(outcome, then = async () => {}) {
         ice.outcome = outcome;
-        try {
-            const sendAbort = new AbortController();
-            const recvAbort = new AbortController();
-            const { send, recv, senderDone, receiverDone } = await start(
-                { "a.bin": bytes(100, 70) },
-                { sendSignal: sendAbort.signal, recvSignal: recvAbort.signal },
-            );
-            await waitFor(() => peerConnections.length >= 2, {
-                label: "both connections",
-            });
-            await then(sendAbort, recvAbort);
-            await Promise.all([senderDone, receiverDone]);
-            return { send: send.record, recv: recv.record };
-        } finally {
-            ice.outcome = "connect";
-        }
+        const sendAbort = new AbortController();
+        const recvAbort = new AbortController();
+        const { send, recv, senderDone, receiverDone } = await start(
+            { "a.bin": bytes(100, 70) },
+            { sendSignal: sendAbort.signal, recvSignal: recvAbort.signal },
+        );
+        await waitFor(() => peerConnections.length >= 2, { label: "both connections" });
+        await then(sendAbort, recvAbort);
+        await Promise.all([senderDone, receiverDone]);
+
+        return { send: send.record, recv: recv.record };
     }
 
     test("peers that never connect both fail instead of waiting", async () => {
@@ -528,8 +547,7 @@ describe("interrupted transfers", () => {
         });
         peerConnections[1].simulateAbruptDisconnect();
 
-        // The receiver is gone; its promise never settles, exactly as it would
-        // not in a closed tab. Only the surviving sender is awaited.
+        // Like a closed tab, the receiver never settles, so only the sender is awaited.
         void receiverDone;
         await senderDone;
 
@@ -571,35 +589,9 @@ describe("interrupted transfers", () => {
     });
 
     test("receiver stops when the sender's tab disappears", async () => {
-        const spec = { "big.bin": bytes(4_000_000, 81) };
-        const { recv, senderDone, receiverDone } = await start(spec);
-
-        await waitFor(() => recv.record.progress > 100_000, {
-            label: "transfer under way",
-        });
-        peerConnections[0].simulateAbruptDisconnect();
-
-        void senderDone.catch(() => {});
-        await receiverDone;
-
-        assert.equal(recv.record.error, "Peer disconnected");
-        assert.equal(recv.record.complete, false);
-    });
-
-    test("rejecting the offer stops both sides cleanly", async () => {
-        const spec = { "unwanted.bin": bytes(500, 91) };
-        const { send, recv, senderDone, receiverDone } = await start(spec, {
-            recv: makeRecorder({ onOffered: (e) => e.reject() }),
-        });
-        await Promise.all([senderDone, receiverDone]);
-
-        assert.match(
-            send.record.error ?? "",
-            /reject/i,
-            "the sender should learn it was declined, not just that the peer vanished",
-        );
-        assert.equal(send.record.complete, false);
-        assert.match(recv.record.error ?? "", /reject/i);
+        const recv = await cutOff({ "big.bin": bytes(4_000_000, 81) }, 100_000);
+        assert.equal(recv.error, "Peer disconnected");
+        assert.equal(recv.complete, false);
     });
 
     test("cancelling a receive tells the sender", async () => {
@@ -635,6 +627,79 @@ describe("interrupted transfers", () => {
     });
 });
 
+describe("stats", () => {
+    test("a receiver reports the bytes it got and how, and nothing else", async () => {
+        const spec = { "a.bin": bytes(300_000, 201), d: { "b.bin": bytes(1000, 202) } };
+        const { recv } = await transfer(spec);
+
+        assert.equal(recv.error, null);
+        const [beacon, ...more] = getBeacons();
+        assert.deepEqual(more, []);
+        assert.equal(beacon.url, STATS_URL);
+        assert.match(beacon.body.token, /^token-/);
+        assert.deepEqual(beacon.body, {
+            token: beacon.body.token,
+            platform: "web",
+            transport: "webrtc",
+            route: "direct",
+            bytes: 301_000,
+        });
+    });
+
+    test("a cancelled receive reports what had arrived", async () => {
+        const controller = new AbortController();
+        const { recv, senderDone, receiverDone } = await start(
+            { "big.bin": bytes(3_000_000, 203) },
+            { recvSignal: controller.signal },
+        );
+        await waitFor(() => recv.record.progress > 100_000, { label: "transfer under way" });
+        controller.abort();
+        await Promise.all([senderDone, receiverDone]);
+
+        const [beacon, ...more] = getBeacons();
+        assert.deepEqual(more, []);
+        assert.equal(beacon.body.bytes, recv.record.progress);
+        assert.ok(beacon.body.bytes < 3_000_000);
+    });
+
+    test("nothing is reported when nothing arrived", async () => {
+        const { senderDone, receiverDone } = await start(
+            { "unwanted.bin": bytes(500, 204) },
+            { recv: makeRecorder({ onOffered: (e) => e.reject() }) },
+        );
+        await Promise.all([senderDone, receiverDone]);
+
+        assert.deepEqual(getBeacons(), []);
+    });
+});
+
+describe("TURN", () => {
+    const TURN = {
+        urls: ["turn:turn.test:3478?transport=udp", "turns:turn.test:443?transport=tcp"],
+        username: "user",
+        credential: "secret",
+    };
+
+    test("without a direct path, peers connect through the TURN servers the relay hands out", async () => {
+        ice.outcome = "turn";
+        const spec = { "a.bin": bytes(300_000, 301) };
+        const without = await transfer(spec);
+        assert.match(without.recv.error ?? "", /WebRTC connection failed/);
+
+        setIceServers([TURN]);
+        const relayed = await transfer(spec);
+        assert.equal(relayed.recv.error, null);
+        assert.equal(relayed.send.error, null);
+        // Both sides of the second transfer, after the public STUN servers.
+        for (const pc of peerConnections.slice(-2)) {
+            const [stun, turn, ...more] = pc.config.iceServers;
+            assert.match([stun.urls].flat()[0], /^stun:/);
+            assert.deepEqual([turn, more], [TURN, []]);
+        }
+        assert.equal(getBeacons().at(-1).body.route, "relay");
+    });
+});
+
 describe("compression", () => {
     /** Runs a transfer of `spec`, counting the bytes on the sender's data channel. */
     async function counted(spec, tamper) {
@@ -654,6 +719,7 @@ describe("compression", () => {
             realSend(tamper ? tamper(data) : data);
         };
         await Promise.all([senderDone, receiverDone]);
+
         return { dir, wire, largest, send: send.record, recv: recv.record };
     }
 
@@ -675,32 +741,29 @@ describe("compression", () => {
     });
 
     test("progress moves a data channel message at a time, not a block", async () => {
-        const spec = { "big.bin": bytes(3 * 1024 * 1024, 193) };
+        const spec = { "big.bin": bytes(3 * MIB, 193) };
         const { send, recv } = await counted(spec);
         assert.equal(recv.error, null);
         for (const side of [send, recv]) {
-            assert.equal(side.progress, 3 * 1024 * 1024);
+            assert.equal(side.progress, 3 * MIB);
             assert.ok(side.largestStep <= MAX_DATA_MESSAGE_BYTES, `steps of ${side.largestStep}`);
         }
     });
 
     test("data messages are as large as both ends take", async () => {
-        const spec = { "big.bin": bytes(2 * 1024 * 1024, 194) };
+        const spec = { "big.bin": bytes(2 * MIB, 194) };
         const { dir, largest } = await counted(spec);
         assertFiles(dir.snapshot(), expectedSnapshot(spec));
         assert.equal(largest, MAX_DATA_MESSAGE_BYTES);
     });
 
     test("a peer that takes smaller messages gets them", async () => {
-        sctpLimits.maxMessageSize = 16 * 1024;
-        try {
-            const spec = { "big.bin": bytes(2 * 1024 * 1024, 195) };
-            const { dir, largest } = await counted(spec);
-            assertFiles(dir.snapshot(), expectedSnapshot(spec));
-            assert.equal(largest, 16 * 1024);
-        } finally {
-            sctpLimits.maxMessageSize = 256 * 1024;
-        }
+        const limit = 16 * 1024;
+        sctpLimits.maxMessageSize = limit;
+        const spec = { "big.bin": bytes(2 * MIB, 195) };
+        const { dir, largest } = await counted(spec);
+        assertFiles(dir.snapshot(), expectedSnapshot(spec));
+        assert.equal(largest, limit);
     });
 
     test("a malformed block fails the receiver", async () => {
@@ -710,6 +773,7 @@ describe("compression", () => {
             first = false;
             const copy = new Uint8Array(data);
             copy[4] = 0x7f;
+
             return copy;
         });
         assert.match(recv.error ?? "", /^Protocol error/);
@@ -718,30 +782,32 @@ describe("compression", () => {
 });
 
 describe("protocol errors", () => {
-    const offer = {
-        type: "offer",
-        entries: [{ kind: "file", path: ["a"], size: 1 }],
-    };
     for (const [name, frame] of [
-        ["a message only the sender sends", () => encodeFrame(offer, Role.Sender)],
+        [
+            "a message only the sender sends",
+            () => encodeFrame({ type: "hashes", hashes: [] }, Role.Sender),
+        ],
         ["an unknown message", () => jsonFrame('{"type":"resume"}')],
         ["a malformed message", () => jsonFrame('{"type":"accept"}')],
+        // A text message would otherwise be read as the length of a byte array.
+        ["a text message", () => "1000000000"],
         [
             "a check of an unknown file",
             () => encodeFrame({ type: "check", files: [{ id: 7, len: 1 }] }, Role.Receiver),
         ],
     ]) {
         test(`${name} from the receiver fails the sender`, async () => {
-            const recv = makeRecorder({
-                onOffered: (e) => {
-                    // Ahead of the receiver's accept.
-                    peerConnections[1]._channels.get("control").send(frame());
-                    e.accept();
-                },
-            });
+            const sink = createFolderSink(new MemoryDirectoryHandle());
+            // Connected by then, and ahead of the receiver's accept.
+            const prepare = sink.prepare;
+            sink.prepare = (tops) => {
+                peerConnections[1]._channels.get("control").send(frame());
+                return prepare(tops);
+            };
+            const recv = makeRecorder();
             const { send, senderDone, receiverDone } = await start(
                 { "a.bin": bytes(500, 5) },
-                { recv },
+                { recv, sink },
             );
             await Promise.all([senderDone, receiverDone]);
 
@@ -753,45 +819,190 @@ describe("protocol errors", () => {
     }
 });
 
+describe("checksums", () => {
+    const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+    const withChecksums = { sendOptions: { checksums: "sha256" } };
+
+    test("come with every file and are checked as it arrives", async () => {
+        const spec = {
+            "a.bin": bytes(300_000, 1),
+            d: { "b.bin": bytes(10, 2), "empty.bin": new Uint8Array(0) },
+        };
+        const { dirHandle, send, recv } = await transfer(spec, withChecksums);
+
+        assert.equal(recv.error, null);
+        assertFiles(dirHandle.snapshot(), expectedSnapshot(spec));
+        const [a, d] = recv.offered.entries;
+        assert.equal(recv.offered.checksums, "sha256");
+        assert.equal(a.checksum, sha256(spec["a.bin"]));
+        assert.deepEqual(
+            d.entries.map((file) => file.checksum),
+            [sha256(spec.d["b.bin"]), sha256(spec.d["empty.bin"])],
+        );
+        assert.deepEqual(send.hashing, { done: 300_010, total: 300_010 });
+        assert.ok(!recv.states.includes("verifying"), "nothing was here to check");
+    });
+
+    test("a file changed on the way fails the receiver, which the sender only sees leave", async () => {
+        const spec = { "a.bin": bytes(200_000, 3) };
+        const dir = new MemoryDirectoryHandle();
+        const { send, recv, senderDone, receiverDone } = await start(spec, {
+            sink: createFolderSink(dir),
+            ...withChecksums,
+        });
+        const channel = await waitFor(() => peerConnections[0]?._channels.get("data"), {
+            label: "sender data channel",
+        });
+        // The block goes raw, so its last byte here is a file byte.
+        const realSend = channel.send.bind(channel);
+        let tampered = false;
+        channel.send = (data) => {
+            if (!tampered) {
+                data = new Uint8Array(data);
+                data[data.length - 1] ^= 1;
+                tampered = true;
+            }
+            realSend(data);
+        };
+        await Promise.all([senderDone, receiverDone]);
+
+        assert.equal(
+            recv.record.error,
+            "a.bin does not match its checksum. Delete it to receive it again.",
+        );
+        assert.ok(send.record.error, "the sender fails too");
+        assert.doesNotMatch(send.record.error, /checksum/, "but is not told why");
+        assert.equal(dir.snapshot()["a.bin"].length, 200_000, "kept for the user to look at");
+    });
+
+    test("what is already here is checked before resuming", async () => {
+        const spec = { "done.bin": bytes(5000, 4), "part.bin": bytes(300_000, 5) };
+        const dir = new MemoryDirectoryHandle();
+        (await dir.getFileHandle("done.bin", { create: true })).bytes = spec["done.bin"];
+        (await dir.getFileHandle("part.bin", { create: true })).bytes = spec["part.bin"].slice(
+            0,
+            100_000,
+        );
+
+        const { send, recv } = await transfer(spec, { dir, ...withChecksums });
+
+        assert.equal(recv.error, null);
+        assertFiles(dir.snapshot(), expectedSnapshot(spec));
+        assert.deepEqual(recv.verifying, { done: 105_000, total: 105_000 });
+        assert.equal(send.progress, 200_000, "only the missing part crosses the wire");
+    });
+
+    test("work the same, with the rest of the codec, without a worker", async () => {
+        // Installed again before the next test.
+        delete globalThis.Worker;
+        const spec = { "a.bin": bytes(2 * MIB, 7), "b.bin": bytes(300_000, 8) };
+        const dir = new MemoryDirectoryHandle();
+        (await dir.getFileHandle("b.bin", { create: true })).bytes = spec["b.bin"].slice(
+            0,
+            100_000,
+        );
+
+        const { send, recv } = await transfer(spec, { dir, ...withChecksums });
+
+        assert.equal(recv.error, null);
+        assertFiles(dir.snapshot(), expectedSnapshot(spec));
+        const total = 2 * MIB + 300_000;
+        assert.deepEqual(send.hashing, { done: total, total });
+        assert.deepEqual(recv.verifying, { done: 100_000, total: 100_000 });
+        assert.equal(send.progress, total - 100_000);
+        assert.equal(recv.progress, total - 100_000);
+        assert.equal(workers.length, 0, "no worker could start");
+    });
+
+    test("a complete file that differs fails before anything is accepted", async () => {
+        // Past 2 MiB, the fingerprint samples only the ends.
+        const offered = bytes(3 * MIB, 6);
+        const local = offered.slice();
+        local[1.5 * MIB] ^= 1;
+        const dir = new MemoryDirectoryHandle();
+        (await dir.getFileHandle("f.bin", { create: true })).bytes = local;
+
+        const { send, recv } = await transfer({ "f.bin": offered }, { dir, ...withChecksums });
+
+        assert.match(recv.error ?? "", /^f\.bin does not match its checksum/);
+        assert.ok(send.error, "the sender sees the receiver leave");
+        assert.ok(!send.states.includes("transferring"), "nothing was accepted");
+        assert.deepEqual(dir.snapshot()["f.bin"], local);
+    });
+});
+
+describe("a sender past the window", () => {
+    /**
+     * A receiver that gets `flood` on its data channel ahead of the sender's
+     * data. When `busy`, it reads none of it until all has arrived.
+     */
+    async function flooded(flood, { busy = false } = {}) {
+        const sink = createFolderSink(new MemoryDirectoryHandle());
+        const { prepare, reserve } = sink;
+        let data;
+        sink.prepare = (tops) => {
+            data = peerConnections[0]._channels.get("data");
+            for (const chunk of flood) data.send(chunk);
+
+            return prepare(tops);
+        };
+        // As when the browser asks the user for more storage.
+        if (busy) {
+            sink.reserve = async (...args) => {
+                await waitFor(() => data.bufferedAmount === 0, { label: "the flood delivered" });
+                return reserve(...args);
+            };
+        }
+        const { recv, senderDone, receiverDone } = await start(
+            { "a.bin": bytes(500, 8) },
+            { sink },
+        );
+        await Promise.all([senderDone, receiverDone]);
+
+        return recv.record;
+    }
+
+    test("fails the receiver once too much is queued", async () => {
+        const flood = Array.from({ length: 40 }, () => new Uint8Array(MAX_BLOCK_BYTES));
+        const recv = await flooded(flood, { busy: true });
+        assert.match(recv.error ?? "", /sent past the window/);
+    });
+
+    test("fails the receiver before it decompresses too much", async () => {
+        // Each block is a few dozen bytes of zstd for a MiB of zeros.
+        const zeros = encodeBlock(new Uint8Array(MAX_BLOCK_BYTES));
+        assert.ok(zeros.length < 1000, `${zeros.length} bytes`);
+        const recv = await flooded(
+            Array.from({ length: 40 }, () => zeros),
+            { busy: true },
+        );
+        assert.match(recv.error ?? "", /sent past the window/);
+    });
+});
+
 describe("resuming an interrupted download", () => {
     test("a cut-off transfer resumes and ends byte-perfect", async () => {
         const payload = bytes(2_000_000, 111);
         const spec = { "movie.bin": payload };
         const dirHandle = new MemoryDirectoryHandle();
-
-        // First attempt: pull the sender away partway through.
-        {
-            const { recv, senderDone, receiverDone } = await start(spec, {
-                sink: createFolderSink(dirHandle),
-            });
-
-            // Past the first block, so some of it is on disk.
-            await waitFor(() => recv.record.progress > 1_300_000, {
-                label: "partial download",
-            });
-            peerConnections[0].simulateAbruptDisconnect();
-            void senderDone.catch(() => {});
-            await receiverDone;
-        }
+        await cutOff(spec, CUT_AFTER, { sink: createFolderSink(dirHandle) });
 
         const partial = dirHandle.snapshot()["movie.bin"];
-        assert.ok(partial.length > 0, "partial data should be on disk");
-        assert.ok(partial.length < payload.length, "should not be complete yet");
+        assert.ok(partial.length > 0 && partial.length < payload.length, `${partial.length} kept`);
         assert.deepEqual(
             Array.from(partial),
             Array.from(payload.subarray(0, partial.length)),
             "the partial prefix must match the source",
         );
 
-        // Second attempt: only the remainder should be sent.
         const second = await transfer(spec, { dir: dirHandle });
         assert.equal(second.send.error, null);
         assert.equal(second.recv.error, null);
         assertFiles(dirHandle.snapshot(), expectedSnapshot(spec));
-        assert.ok(
-            second.send.progress < payload.length,
-            `resume should skip the ${partial.length} bytes already on disk, ` +
-                `but sent ${second.send.progress} of ${payload.length}`,
+        assert.equal(
+            second.send.progress,
+            payload.length - partial.length,
+            "only the rest is sent",
         );
     });
 
@@ -819,6 +1030,7 @@ describe("resuming an interrupted download", () => {
         a.bytes = bytes(2000, 9);
         const b = await dir.getFileHandle("b.bin", { create: true });
         b.bytes = bytes(400, 9);
+
         return dir;
     };
     const offered = { "a.bin": bytes(5000, 171), "b.bin": bytes(300, 172) };
@@ -859,82 +1071,62 @@ describe("resuming an interrupted download", () => {
         assert.equal(send.progress, 10);
         assert.deepEqual(recv.conflicts, { replaced: 0, skipped: 2 });
     });
-
-    test("resuming without existing data transfers everything", async () => {
-        const spec = { "fresh.bin": bytes(50_000, 121) };
-        const { dirHandle, send } = await transfer(spec);
-        assert.equal(send.error, null);
-        assert.equal(send.progress, 50_000, "every byte is sent");
-        assertFiles(dirHandle.snapshot(), expectedSnapshot(spec));
-    });
 });
 
 describe("relay behaviour", () => {
-    const receive = async (code) => {
-        const recv = makeRecorder();
-        await runReceive(
-            code,
-            createFolderSink(new MemoryDirectoryHandle()),
-            "skip",
-            recv.emit,
-            new AbortController().signal,
-        );
-        assert.equal(recv.record.complete, false);
-        return recv.record.error ?? "";
+    /** Why receiving `code` failed. */
+    const failure = async (code) => {
+        const { record } = await receive(code);
+        assert.equal(record.complete, false);
+
+        return record.error ?? "";
     };
 
-    test("an unknown share code surfaces an error", async () => {
-        assert.match(await receive("ZZZZ000000"), /no transfer with this code/i);
-    });
-
-    test("a malformed code is rejected before contacting the relay", async () => {
-        assert.match(await receive("K7Q2"), /invalid code/i);
-    });
-
-    test("a wrong password fails on both sides", async () => {
+    /** A sender of one small file, and its code. */
+    const sender = async () => {
         const send = makeRecorder();
-        const senderDone = runSend(
+        const done = runSend(
             makeEntries({ "x.bin": bytes(100, 141) }),
             send.emit,
             new AbortController().signal,
         );
         const code = await waitFor(() => send.record.code, { label: "share code" });
-        const last = code.endsWith("0") ? "1" : "0";
-        const error = await receive(`${code.slice(0, -1)}${last}`);
-        await senderDone;
+
+        return { send: send.record, done, code };
+    };
+
+    test("an unknown share code surfaces an error", async () => {
+        assert.match(await failure("ZZZZ000000"), /no transfer with this code/i);
+    });
+
+    test("a malformed code is rejected before contacting the relay", async () => {
+        assert.match(await failure("K7Q2"), /invalid code/i);
+    });
+
+    test("a wrong password fails on both sides", async () => {
+        const { send, done, code } = await sender();
+        const error = await failure(mistyped(code));
+        await done;
 
         assert.match(error, /did not match/i);
-        assert.match(send.record.error ?? "", /did not match/i);
+        assert.match(send.error ?? "", /did not match/i);
     });
 
     test("only the bare code is accepted", async () => {
         const code = "K7Q29XMV4P";
         for (const input of [`https://fsend.sh/receive#${code}`, ` ${code}`]) {
-            assert.match(await receive(input), /invalid code/i, input);
+            assert.match(await failure(input), /invalid code/i, input);
         }
     });
 
     test("a lowercase code is accepted", async () => {
-        const send = makeRecorder();
-        const recv = makeRecorder();
-        const senderDone = runSend(
-            makeEntries({ "x.bin": bytes(100, 151) }),
-            send.emit,
-            new AbortController().signal,
-        );
-        const code = await waitFor(() => send.record.code, { label: "share code" });
+        const { done, code } = await sender();
         assert.equal(code, code.toUpperCase(), "codes are shown upper-case");
-        await runReceive(
-            code.toLowerCase(),
-            createFolderSink(new MemoryDirectoryHandle()),
-            "skip",
-            recv.emit,
-            new AbortController().signal,
-        );
-        await senderDone;
+        const { record } = await receive(code.toLowerCase());
+        await done;
 
-        assert.equal(recv.record.error, null);
-        assert.ok(recv.record.complete);
+        assert.equal(record.error, null);
+        assert.ok(record.complete);
     });
 
     test("the connection is reported as direct", async () => {

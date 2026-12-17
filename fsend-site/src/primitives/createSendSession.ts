@@ -1,25 +1,61 @@
-import { createMemo, createSignal } from "solid-js";
+import { createMemo, createSignal, onCleanup } from "solid-js";
 import { runSend } from "../lib/transfer/send";
-import { buildOffer, offerSizeBytes } from "../lib/files/tree";
-import { createTransferRun, stepOf } from "./createTransferRun";
+import { runServe } from "../lib/transfer/serve";
+import { ServeStatus } from "../lib/transfer/serveStatus";
+import { buildOffer, offerSize } from "../lib/files/tree";
+import { createTransferRun, percentOf, stepOf } from "./createTransferRun";
 import type { SelectedEntry } from "../lib/types";
+import { MAX_RECEIVERS, type Algorithm } from "../lib/proto";
+
+/** How the files are checksummed, if the user asks for checksums. */
+const ALGORITHM: Algorithm = "sha256";
+/** How often a serve's numbers are brought up to date. */
+const STATUS_REFRESH_MS = 1_000;
+
+/** What a serve shows. */
+export interface ServeSnapshot {
+    /** Bytes per second, over the last few seconds. */
+    rate: number;
+    leftMs: number;
+    sent: number;
+    receiving: number;
+    done: number;
+    failed: number;
+    turnedAway: number;
+    reconnecting: boolean;
+}
+
+const snapshot = (status: ServeStatus): ServeSnapshot => ({
+    rate: status.rate(),
+    leftMs: status.left() ?? 0,
+    sent: status.sent,
+    receiving: status.receiving,
+    done: status.done,
+    failed: status.failed,
+    turnedAway: status.turnedAway,
+    reconnecting: status.reconnecting,
+});
 
 export interface SelectedItem {
     entry: SelectedEntry;
-    /// null while measuring
+    /** Null while measuring. */
     sizeBytes: number | null;
-    /// Why it could not be measured.
+    /** Why it could not be measured. */
     error?: string;
 }
 
 type SendState =
     | "selecting"
+    | "hashing"
     | "connecting"
     | "waiting"
     | "handshaking"
     | "waitingAccept"
     | "transferring"
     | "completed"
+    | "serving"
+    /** The time to serve is up. */
+    | "served"
     | "error";
 
 export function createSendSession() {
@@ -29,6 +65,20 @@ export function createSendSession() {
     const [items, setItems] = createSignal<SelectedItem[]>([]);
     const [shareCode, setShareCode] = createSignal("");
     const [expiresAtMs, setExpiresAtMs] = createSignal(0);
+    /** Whether every file is offered with its checksum. */
+    const [checksums, setChecksums] = createSignal(false);
+    /** 0-100 while the files are read for their checksums. */
+    const [hashed, setHashed] = createSignal(0);
+    /** Whether the files are served under one code to any number of receivers. */
+    const [serve, setServe] = createSignal(false);
+    /** Of an earlier serve, to serve under its code again. */
+    const [key, setKey] = createSignal("");
+    /** The key of the running serve. */
+    const [servedKey, setServedKey] = createSignal("");
+    const [status, setStatus] = createSignal<ServeSnapshot | null>(null);
+    let ticker: ReturnType<typeof setInterval> | undefined;
+    const stopTicking = () => clearInterval(ticker);
+    onCleanup(stopTicking);
 
     const entries = createMemo(() => items().map((item) => item.entry));
     const selectionSizeBytes = createMemo(() =>
@@ -39,7 +89,7 @@ export function createSendSession() {
         let measured: Partial<SelectedItem>;
         try {
             measured = {
-                sizeBytes: offerSizeBytes((await buildOffer([item.entry])).entries),
+                sizeBytes: offerSize((await buildOffer([item.entry])).offer),
             };
         } catch (err) {
             measured = { error: err instanceof Error ? err.message : String(err) };
@@ -52,10 +102,8 @@ export function createSendSession() {
     };
 
     const add = (added: SelectedEntry[]) => {
-        const pending: SelectedItem[] = added.map((entry) => ({
-            entry,
-            sizeBytes: null,
-        }));
+        const pending: SelectedItem[] = added.map((entry) => ({ entry, sizeBytes: null }));
+
         setItems((current) => [...current, ...pending]);
         for (const item of pending) void measure(item);
     };
@@ -67,17 +115,35 @@ export function createSendSession() {
     // Events of an earlier attempt that are still on their way are ignored.
     let attempt = 0;
 
+    const onHashing = (done: number, total: number) => {
+        setHashed(percentOf(done, total));
+        setState(done < total ? "hashing" : "connecting");
+    };
+
+    const onError = (message: string) => {
+        run.setError(message);
+        setState("error");
+    };
+
     const start = () => {
         if (entries().length === 0) return;
         const signal = run.beginAttempt();
         const current = ++attempt;
         setState("connecting");
 
+        if (serve()) {
+            startServing(signal, current);
+            return;
+        }
+
         runSend(
             entries(),
             (event) => {
                 if (current !== attempt) return;
                 switch (event.type) {
+                    case "hashing":
+                        onHashing(event.done, event.total);
+                        break;
                     case "code":
                         setShareCode(event.code);
                         setExpiresAtMs(Date.now() + event.expiresInSecs * 1000);
@@ -105,21 +171,69 @@ export function createSendSession() {
                         break;
                     case "error":
                         run.tracker.cleanup();
-                        run.setError(event.message);
-                        setState("error");
+                        onError(event.message);
                         break;
                 }
             },
             signal,
+            { checksums: checksums() ? ALGORITHM : undefined },
         );
     };
 
-    /// Back to the selection, which is kept.
+    const startServing = (signal: AbortSignal, current: number) => {
+        const served = new ServeStatus();
+        const refresh = () => setStatus(snapshot(served));
+
+        runServe(
+            entries(),
+            (event) => {
+                if (current !== attempt) return;
+                served.record(event);
+                switch (event.type) {
+                    case "hashing":
+                        onHashing(event.done, event.total);
+                        break;
+                    case "serving":
+                        setShareCode(event.code);
+                        setServedKey(event.key);
+                        setState("serving");
+                        refresh();
+                        ticker = setInterval(refresh, STATUS_REFRESH_MS);
+                        break;
+                    case "ended":
+                        stopTicking();
+                        refresh();
+                        setState("served");
+                        break;
+                    case "error":
+                        stopTicking();
+                        onError(event.message);
+                        break;
+                }
+            },
+            signal,
+            {
+                maxReceivers: MAX_RECEIVERS,
+                checksums: checksums() ? ALGORITHM : undefined,
+                key: key().trim() || undefined,
+            },
+        );
+    };
+
+    /** Back to the selection, which is kept. */
     const reset = () => {
         attempt++;
+        stopTicking();
+        setStatus(null);
         setState("selecting");
         setShareCode("");
         run.setError("");
+    };
+
+    /** Cancels the attempt, or stops serving, back to the selection. */
+    const stop = () => {
+        run.abort();
+        reset();
     };
 
     return {
@@ -127,23 +241,33 @@ export function createSendSession() {
         error: run.error,
         connection: run.connection,
         progress: run.progress,
-        isTransferring: () => state() === "transferring",
+        isTransferring: () => state() === "transferring" || state() === "serving",
         /** Which of Choose / Share Code / Transfer is in progress. */
         step: () => stepOf(state(), "selecting"),
         entries,
         shareCode,
         expiresAtMs,
+        algorithm: ALGORITHM,
+        checksums,
+        setChecksums,
+        hashed,
+        serve,
+        setServe,
+        key,
+        setKey,
+        servedKey,
+        status,
         items,
         selectionSizeBytes,
         add,
         remove,
         start,
-        /// Back to an empty selection.
+        /** Back to an empty selection. */
         cancel: () => {
-            run.abort();
-            reset();
+            stop();
             setItems([]);
         },
+        stop,
         reset,
     };
 }

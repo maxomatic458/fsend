@@ -1,14 +1,17 @@
+import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { installWebRtc, resetWebRtc } from "./webrtc.mjs";
 import { installRelay, resetRelay } from "./relay.mjs";
-import { installDom, resetDom, getDownloads } from "./dom.mjs";
-import { MemoryDirectoryHandle } from "./fs-access.mjs";
+import { installDom, resetDom, getBeacons, getDownloads } from "./dom.mjs";
+import { installWorker, workers } from "./worker.mjs";
+import { MemoryDirectoryHandle, resetFsAccess } from "./fs-access.mjs";
 import { unzip } from "./zip.mjs";
 
-export { MemoryDirectoryHandle, getDownloads, unzip };
+export { MemoryDirectoryHandle, getBeacons, getDownloads, unzip, workers };
+export { dropServer, isServed, setIceServers, setServeSecs } from "./relay.mjs";
 
-// The app loads its wasm with fetch(); hand it the bytes up front instead.
-const { initSync } = await import("../.build/app.mjs");
+// The app loads its wasm with fetch(), hand it the bytes up front instead.
+const { createFolderSink, initSync, runReceive } = await import("../.build/app.mjs");
 initSync({
     module: readFileSync(
         new URL("../../src/lib/proto/pkg/fsend_proto_wasm_bg.wasm", import.meta.url),
@@ -20,7 +23,9 @@ let peerConnections = [];
 export function installBrowserEnv({ latencyMs = 0, instantDrain = false } = {}) {
     installDom(globalThis);
     installRelay(globalThis);
+    installWorker(globalThis);
     peerConnections = installWebRtc(globalThis, { latencyMs, instantDrain });
+
     return peerConnections;
 }
 
@@ -28,7 +33,9 @@ export function resetBrowserEnv() {
     resetWebRtc();
     resetRelay();
     resetDom();
+    resetFsAccess();
     peerConnections.length = 0;
+    workers.length = 0;
 }
 
 /** Deterministic pseudo-random bytes, so failures are reproducible. */
@@ -41,6 +48,7 @@ export function bytes(n, seed = 1) {
         x ^= x << 5;
         out[i] = x & 0xff;
     }
+
     return out;
 }
 
@@ -49,9 +57,8 @@ export function bytes(n, seed = 1) {
  *
  *   { "a.txt": bytes(10), "dir": { "b.bin": bytes(20) } }
  *
- * `mode: "file"` produces plain File entries (what a drag-and-drop or an
- * <input> yields); `mode: "handle"` produces File System Access handles, which
- * is the path a Chromium picker takes.
+ * `mode: "file"` produces plain File entries, as a drop or an <input> yields.
+ * `mode: "handle"` produces File System Access handles, as a Chromium picker does.
  */
 export function makeEntries(spec, mode = "file") {
     const entries = [];
@@ -82,6 +89,7 @@ export function makeEntries(spec, mode = "file") {
             }
         }
     }
+
     return entries;
 }
 
@@ -92,6 +100,7 @@ function flattenSpec(spec, prefix = "") {
         if (value instanceof Uint8Array) out.push([path, value]);
         else out.push(...flattenSpec(value, path));
     }
+
     return out;
 }
 
@@ -113,6 +122,7 @@ function dirHandleFor(name, spec) {
             value instanceof Uint8Array ? fileHandleFor(child, value) : dirHandleFor(child, value),
         );
     }
+
     return {
         kind: "directory",
         name,
@@ -120,6 +130,18 @@ function dirHandleFor(name, spec) {
             for (const [n, h] of children) yield [n, h];
         },
     };
+}
+
+/** Asserts that two `{ path: bytes }` snapshots hold the same files. */
+export function assertFiles(actual, expected) {
+    assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort(), "file paths differ");
+    for (const path of Object.keys(expected)) {
+        assert.deepEqual(
+            Array.from(actual[path]),
+            Array.from(expected[path]),
+            `contents differ for ${path}`,
+        );
+    }
 }
 
 /** Flatten a spec to { path: bytes } for comparison against a snapshot. */
@@ -130,6 +152,7 @@ export function expectedSnapshot(spec, prefix = "") {
         if (value instanceof Uint8Array) out[path] = value;
         else Object.assign(out, expectedSnapshot(value, path));
     }
+
     return out;
 }
 
@@ -141,19 +164,22 @@ export function makeRecorder({ onOffered } = {}) {
     const record = {
         code: null,
         states: [],
-        /// When each kind of event first arrived.
+        /** When each kind of event first arrived. */
         at: {},
         progress: 0,
-        /// The largest progress step.
+        /** The largest progress step. */
         largestStep: 0,
         complete: false,
         error: null,
         offered: null,
         entries: null,
-        /// Bytes present per entry by the end.
+        /** Bytes present per entry by the end. */
         present: null,
         connectionType: null,
         conflicts: null,
+        /** The last { done, total } of checksumming before sending, and of checking before accepting. */
+        hashing: null,
+        verifying: null,
     };
 
     const emit = (event) => {
@@ -164,7 +190,7 @@ export function makeRecorder({ onOffered } = {}) {
                 record.code = event.code;
                 break;
             case "offered":
-                record.offered = event.files;
+                record.offered = event.offer;
                 if (onOffered) onOffered(event);
                 else event.accept();
                 break;
@@ -176,6 +202,10 @@ export function makeRecorder({ onOffered } = {}) {
                 record.progress += event.bytes;
                 record.largestStep = Math.max(record.largestStep, event.bytes);
                 record.present[event.entry] += event.bytes;
+                break;
+            case "hashing":
+            case "verifying":
+                record[event.type] = { done: event.done, total: event.total };
                 break;
             case "connectionType":
                 record.connectionType = event.kind;
@@ -194,6 +224,18 @@ export function makeRecorder({ onOffered } = {}) {
 
     return { record, emit };
 }
+
+/** Receives `code` into a fresh folder, answering the offer with `onOffered` if given. */
+export async function receive(code, { onOffered } = {}) {
+    const dir = new MemoryDirectoryHandle();
+    const recv = makeRecorder({ onOffered });
+    await runReceive(code, createFolderSink(dir), "skip", recv.emit, new AbortController().signal);
+
+    return { dir, record: recv.record };
+}
+
+/** `code` with its last symbol changed, so its password is wrong. */
+export const mistyped = (code) => `${code.slice(0, -1)}${code.endsWith("0") ? "1" : "0"}`;
 
 export function waitFor(predicate, { timeout = 5000, label = "condition" } = {}) {
     return new Promise((resolve, reject) => {
@@ -237,5 +279,6 @@ export function jsonFrame(json) {
     const frame = new Uint8Array(5 + payload.length);
     new DataView(frame.buffer).setUint32(0, payload.length + 1);
     frame.set(payload, 5);
+
     return frame;
 }

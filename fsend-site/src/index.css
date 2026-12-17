@@ -303,6 +303,10 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+    html {
+        scroll-behavior: auto;
+    }
+
     .scroll-hint {
         animation: none;
         opacity: 0.8;
@@ -318,23 +322,11 @@
     body {
         background-color: var(--canvas);
         color: var(--ink);
-        font-family:
-            "Source Sans 3",
-            ui-sans-serif,
-            system-ui,
-            -apple-system,
-            "Segoe UI",
-            sans-serif;
+        @apply font-sans;
         -webkit-font-smoothing: antialiased;
     }
 
     ::selection {
         background-color: color-mix(in oklab, var(--flame) 30%, transparent);
-    }
-}
-
-@media (prefers-reduced-motion: reduce) {
-    html {
-        scroll-behavior: auto;
     }
 }

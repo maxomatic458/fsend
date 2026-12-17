@@ -13,11 +13,17 @@ class TypeMismatchError extends Error {
     }
 }
 
-/** Bytes writes may still add, as a browser's real limit; a test may lower it. */
+/** Bytes writes may still add, as a browser's real limit, which a test may lower. */
 export const storageLimit = { left: Infinity };
 
-/** How long reopening a partial file takes, as browsers copy it first; and when one last finished. */
+/** How long reopening a partial file takes, as browsers copy it first, and when one last finished. */
 export const reopening = { ms: 0, doneAt: 0 };
+
+export function resetFsAccess() {
+    storageLimit.left = Infinity;
+    reopening.ms = 0;
+    reopening.doneAt = 0;
+}
 
 export class MemoryFileHandle {
     constructor(name) {
@@ -35,6 +41,7 @@ export class MemoryFileHandle {
             await new Promise((resolve) => setTimeout(resolve, reopening.ms));
             reopening.doneAt = Date.now();
         }
+
         return new MemoryWritable(this, keepExistingData);
     }
 }
@@ -96,6 +103,7 @@ export class MemoryDirectoryHandle {
         if (!create) throw new NotFoundError(name);
         const dir = new MemoryDirectoryHandle(name);
         this._children.set(name, dir);
+
         return dir;
     }
 
@@ -108,6 +116,7 @@ export class MemoryDirectoryHandle {
         if (!create) throw new NotFoundError(name);
         const fh = new MemoryFileHandle(name);
         this._children.set(name, fh);
+
         return fh;
     }
 
@@ -127,6 +136,7 @@ export class MemoryDirectoryHandle {
             if (handle.kind === "file") out[path] = handle.bytes;
             else Object.assign(out, handle.snapshot(path));
         }
+
         return out;
     }
 }

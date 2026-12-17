@@ -1,12 +1,15 @@
 use fsend_proto::{
-    code::{Code, CodeError, Nameplate},
+    code::{Code, CodeError, Nameplate, Owner, ServeKey},
     pairing::{self, PairingError, Signal},
     peer::{
-        self, ReceiverMessage, SenderMessage, block, frame, limits, offer, progress,
-        resume::{self, Fingerprint},
+        AcceptedFile, CheckedFile, Entry, Message, Offer, ReceiverMessage, SenderMessage, block,
+        checksum::{self, Algorithm},
+        frame, offer, progress,
+        resume::{self, Fingerprint, Local},
     },
     relay::ServerMessage,
 };
+use js_sys::Uint8Array;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -42,10 +45,40 @@ pub fn code_link(site: &str, code: &str) -> Result<String, JsError> {
 #[wasm_bindgen(js_name = newCode)]
 pub fn new_code(nameplate: &str) -> Option<String> {
     let nameplate: Nameplate = nameplate.parse().ok()?;
-    Some(Code::with_random_password(&nameplate).to_string())
+    Some(Code::with_random_password(&nameplate)?.to_string())
 }
 
-/// The JSON `ServerMessage` in a relay text frame; throws on an invalid one.
+/// The relay's part of `code`. Throws on an invalid code.
+#[wasm_bindgen(js_name = nameplateOf)]
+pub fn nameplate_of(code: &str) -> Result<String, JsError> {
+    Ok(code.parse::<Code>()?.nameplate().to_string())
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+struct ServedCode {
+    key: String,
+    code: String,
+    owner: Owner,
+}
+
+#[wasm_bindgen(js_name = newServeKey)]
+pub fn new_serve_key() -> String {
+    ServeKey::random().to_string()
+}
+
+/// The JSON `ServedCode` of `key`, upper-cased. Throws on an invalid key.
+#[wasm_bindgen(js_name = servedCode)]
+pub fn served_code(key: &str) -> Result<String, JsError> {
+    let key = key.parse::<ServeKey>()?;
+    Ok(json(&ServedCode {
+        key: key.to_string(),
+        code: key.code().to_string(),
+        owner: key.owner(),
+    }))
+}
+
+/// The JSON `ServerMessage` in a relay text frame. Throws on an invalid one.
 #[wasm_bindgen(js_name = parseServerMessage)]
 pub fn parse_server_message(text: &str) -> Result<String, JsError> {
     Ok(json(&serde_json::from_str::<ServerMessage>(text)?))
@@ -72,8 +105,21 @@ fn thrown(error: PairingError) -> JsError {
     JsError::new(&json(&error))
 }
 
-// `Pake` and `Channel` take and return whole binary relay frames.
+/// JSON text of a protocol value.
+///
+/// # PANICS: if `value` fails to serialize.
+fn json(value: &impl Serialize) -> String {
+    serde_json::to_string(value).expect("protocol values serialize")
+}
 
+fn byte_arrays(frames: &[Vec<u8>]) -> Vec<Uint8Array> {
+    frames
+        .iter()
+        .map(|frame| Uint8Array::from(frame.as_slice()))
+        .collect()
+}
+
+/// Takes and returns whole binary relay frames, like [`Channel`].
 #[wasm_bindgen]
 pub struct Pake {
     pake: pairing::Pake,
@@ -84,6 +130,7 @@ pub struct Pake {
 impl Pake {
     pub fn start(code: &str) -> Result<Pake, JsError> {
         let (pake, message) = pairing::Pake::start(&code.parse()?);
+
         Ok(Self {
             pake,
             message: Signal::Pake(message).encode(),
@@ -100,6 +147,7 @@ impl Pake {
         let Some(Signal::Pake(message)) = Signal::decode(frame) else {
             return Err(thrown(PairingError::UnexpectedSignal));
         };
+
         self.pake
             .finish(&message, role.into())
             .map(Channel)
@@ -107,30 +155,34 @@ impl Pake {
     }
 }
 
+/// A sealed message may take several frames.
 #[wasm_bindgen]
 pub struct Channel(pairing::Channel);
 
 #[wasm_bindgen]
 impl Channel {
-    /// `message` is a JSON `Sealed`.
-    pub fn seal(&mut self, message: &str) -> Result<Vec<u8>, JsError> {
-        let sealed = self.0.seal(&serde_json::from_str(message)?);
-        Ok(Signal::Sealed(sealed).encode())
+    /// The frames of `message`, a JSON `Sealed`.
+    pub fn seal(&mut self, message: &str) -> Result<Vec<Uint8Array>, JsError> {
+        let frames = self
+            .0
+            .seal(&serde_json::from_str(message)?)
+            .map_err(thrown)?;
+
+        Ok(byte_arrays(&frames))
     }
 
-    /// The JSON `Sealed` in the peer's next frame.
-    pub fn open(&mut self, frame: &[u8]) -> Result<String, JsError> {
-        let Some(Signal::Sealed(sealed)) = Signal::decode(frame) else {
-            return Err(thrown(PairingError::UnexpectedSignal));
-        };
-        let message = self.0.open(&sealed).map_err(thrown)?;
-        Ok(json(&message))
+    /// The frames of a plaintext from [`encode_offer`].
+    #[wasm_bindgen(js_name = sealPlaintext)]
+    pub fn seal_plaintext(&mut self, plaintext: &[u8]) -> Vec<Uint8Array> {
+        byte_arrays(&self.0.seal_plaintext(plaintext))
     }
-}
 
-/// JSON text of a value that always serializes.
-fn json(value: &impl Serialize) -> String {
-    serde_json::to_string(value).expect("protocol values serialize")
+    /// The JSON `Sealed` once the peer's `frame` completes a message.
+    pub fn open(&mut self, frame: &[u8]) -> Result<Option<String>, JsError> {
+        let message = self.0.open(frame).map_err(thrown)?;
+
+        Ok(message.map(|message| json(&message)))
+    }
 }
 
 /// One control frame of `message`, a JSON `SenderMessage` or `ReceiverMessage` as `from` sends.
@@ -166,29 +218,26 @@ impl FrameDecoder {
     /// The next message as a JSON `SenderMessage` or `ReceiverMessage`, if one is complete.
     #[wasm_bindgen(js_name = nextMessage)]
     pub fn next_message(&mut self) -> Result<Option<String>, JsError> {
-        Ok(match self.from {
-            Role::Sender => self
-                .decoder
-                .next_message::<SenderMessage>()?
-                .map(|m| json(&m)),
-            Role::Receiver => self
-                .decoder
-                .next_message::<ReceiverMessage>()?
-                .map(|m| json(&m)),
-        })
+        match self.from {
+            Role::Sender => self.next_json::<SenderMessage>(),
+            Role::Receiver => self.next_json::<ReceiverMessage>(),
+        }
+    }
+}
+
+impl FrameDecoder {
+    fn next_json<M: Message>(&mut self) -> Result<Option<String>, JsError> {
+        Ok(self
+            .decoder
+            .next_message::<M>()?
+            .map(|message| json(&message)))
     }
 }
 
 /// A data stream block of `data`, 1 to `MAX_BLOCK_BYTES` file bytes, compressed if `compress` and that helps.
 #[wasm_bindgen(js_name = encodeBlock)]
 pub fn encode_block(data: &[u8], compress: bool) -> Result<Vec<u8>, JsError> {
-    if !(1..=limits::MAX_BLOCK_BYTES).contains(&data.len()) {
-        return Err(JsError::new(&format!(
-            "a block holds 1 to {} bytes",
-            limits::MAX_BLOCK_BYTES
-        )));
-    }
-    Ok(block::encode(data, compress))
+    Ok(block::try_encode(data, compress)?)
 }
 
 /// Reassembles the file bytes of blocks from data stream bytes split anywhere.
@@ -218,34 +267,34 @@ impl BlockDecoder {
         self.0.partial() as f64
     }
 
-    /// The file bytes of the next complete block; throws on a malformed one.
+    /// The file bytes of the next complete block. Throws on a malformed one.
     #[wasm_bindgen(js_name = nextBlock)]
     pub fn next_block(&mut self) -> Result<Option<Vec<u8>>, JsError> {
         Ok(self.0.next_block()?)
     }
 }
 
-/// Turns counts of data stream bytes into progress per top-level entry, in stream order.
+/// Turns counts of data stream bytes into progress per accepted file.
 #[wasm_bindgen]
 pub struct Progress(progress::Progress);
 
 #[wasm_bindgen]
 impl Progress {
-    /// For the JSON `AcceptedFile[]` `files` of the JSON `Entry[]` `entries`, with `top_of` from `topEntries`.
+    /// For the JSON `AcceptedFile[]` `files` of the JSON `Entry[]` `entries`.
     #[wasm_bindgen(constructor)]
-    pub fn new(entries: &str, files: &str, top_of: &[u32]) -> Result<Progress, JsError> {
-        let entries: Vec<_> = serde_json::from_str(entries)?;
-        let files: Vec<_> = serde_json::from_str(files)?;
-        let top_of: Vec<usize> = top_of.iter().map(|&top| top as usize).collect();
-        Ok(Self(progress::Progress::new(&entries, &files, &top_of)))
+    pub fn new(entries: &str, files: &str) -> Result<Progress, JsError> {
+        let entries: Vec<Entry> = serde_json::from_str(entries)?;
+        let files: Vec<AcceptedFile> = serde_json::from_str(files)?;
+
+        Ok(Self(progress::Progress::new(&entries, &files)))
     }
 
-    /// `[top, bytes, top, bytes, ...]`: the bytes of each top-level entry among the next `n`.
+    /// `[id, bytes, id, bytes, ...]`: the bytes of each file among the next `n`.
     pub fn advance(&mut self, n: f64) -> Vec<f64> {
         self.0
             .advance(n as u64)
             .into_iter()
-            .flat_map(|(top, bytes)| [top as f64, bytes as f64])
+            .flat_map(|(id, bytes)| [id as f64, bytes as f64])
             .collect()
     }
 }
@@ -255,48 +304,71 @@ impl Progress {
 pub fn crc32(data: &[u8], previous: u32) -> u32 {
     let mut hasher = crc32fast::Hasher::new_with_initial(previous);
     hasher.update(data);
+
     hasher.finalize()
 }
 
-/// The highest protocol version both sides speak.
-#[wasm_bindgen]
-pub fn negotiate(version: u32, min_version: u32) -> Option<u32> {
-    peer::negotiate(version, min_version)
-}
-
-/// Checks `entries`, a JSON `Entry[]`, against the offer rules.
+/// Checks `offer`, a JSON `Offer`, against the offer rules.
 #[wasm_bindgen(js_name = validateOffer)]
-pub fn validate_offer(entries: &str) -> Result<(), JsError> {
-    Ok(offer::validate(&serde_json::from_str::<Vec<_>>(entries)?)?)
+pub fn validate_offer(offer: &str) -> Result<(), JsError> {
+    Ok(offer::validate(&serde_json::from_str(offer)?)?)
 }
 
-/// The control frame of an offer of `entries`, a JSON `Entry[]`, once they are valid.
+/// The sealed plaintext of `offer`, a JSON `Offer`. Throws unless it follows the offer rules.
 #[wasm_bindgen(js_name = encodeOffer)]
-pub fn encode_offer(entries: &str) -> Result<Vec<u8>, JsError> {
-    Ok(offer::encode(&serde_json::from_str::<Vec<_>>(entries)?)?)
+pub fn encode_offer(offer: &str) -> Result<Vec<u8>, JsError> {
+    Ok(offer::encode(&serde_json::from_str(offer)?)?)
+}
+
+/// JSON `Entry[]` of `offer`, a JSON `Offer`. An entry's id is its index.
+#[wasm_bindgen(js_name = flattenOffer)]
+pub fn flatten_offer(offer: &str) -> Result<String, JsError> {
+    Ok(json(&serde_json::from_str::<Offer>(offer)?.flatten()))
+}
+
+/// Hashes a file's bytes as they come.
+#[wasm_bindgen]
+pub struct Hasher(checksum::Hasher);
+
+#[wasm_bindgen]
+impl Hasher {
+    /// For a JSON `Algorithm`, such as `sha256`.
+    #[wasm_bindgen(constructor)]
+    pub fn new(algorithm: &str) -> Result<Hasher, JsError> {
+        let algorithm: Algorithm = serde_json::from_value(algorithm.into())?;
+
+        Ok(Self(algorithm.hasher()))
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    /// The digest as lowercase hex.
+    pub fn finish(self) -> String {
+        self.0.finish().to_string()
+    }
 }
 
 /// Checks `files`, a JSON `AcceptedFile[]`, against the offered `entries`.
 #[wasm_bindgen(js_name = checkAccept)]
 pub fn check_accept(entries: &str, files: &str) -> Result<(), JsError> {
-    let entries: Vec<_> = serde_json::from_str(entries)?;
-    Ok(offer::check_accept(
-        &entries,
-        &serde_json::from_str::<Vec<_>>(files)?,
-    )?)
+    let entries: Vec<Entry> = serde_json::from_str(entries)?;
+    let files: Vec<AcceptedFile> = serde_json::from_str(files)?;
+
+    Ok(offer::check_accept(&entries, &files)?)
 }
 
 /// Checks `files`, a JSON `CheckedFile[]`, against the offered `entries`.
 #[wasm_bindgen(js_name = checkLengths)]
 pub fn check_lengths(entries: &str, files: &str) -> Result<(), JsError> {
-    let entries: Vec<_> = serde_json::from_str(entries)?;
-    Ok(offer::check_lengths(
-        &entries,
-        &serde_json::from_str::<Vec<_>>(files)?,
-    )?)
+    let entries: Vec<Entry> = serde_json::from_str(entries)?;
+    let files: Vec<CheckedFile> = serde_json::from_str(files)?;
+
+    Ok(offer::check_lengths(&entries, &files)?)
 }
 
-/// JSON `[number, number][]`: the byte ranges of a file's first `len` bytes that are fingerprinted.
+/// JSON `[number, number][]`: the byte ranges that are fingerprinted.
 #[wasm_bindgen(js_name = fingerprintRanges)]
 pub fn fingerprint_ranges(len: f64) -> String {
     json(&Fingerprint::ranges(len as u64))
@@ -311,47 +383,27 @@ pub fn fingerprint(sampled: &[u8]) -> String {
 /// JSON `CheckedFile[]`: the local files, given as a JSON `Local[]`, to fingerprint.
 #[wasm_bindgen(js_name = filesToCheck)]
 pub fn files_to_check(entries: &str, local: &str) -> Result<String, JsError> {
-    let entries: Vec<_> = serde_json::from_str(entries)?;
-    Ok(json(&resume::to_check(
-        &entries,
-        &serde_json::from_str::<Vec<_>>(local)?,
-    )))
+    let entries: Vec<Entry> = serde_json::from_str(entries)?;
+    let local: Vec<Local> = serde_json::from_str(local)?;
+
+    Ok(json(&resume::to_check(&entries, &local)))
 }
 
 /// The JSON `Plan` for `entries` with `local` present, given the ids whose fingerprints matched.
 #[wasm_bindgen(js_name = planReceive)]
 pub fn plan_receive(entries: &str, local: &str, verified: &[u32]) -> Result<String, JsError> {
-    let entries: Vec<_> = serde_json::from_str(entries)?;
-    Ok(json(&resume::plan(
-        &entries,
-        &serde_json::from_str::<Vec<_>>(local)?,
-        verified,
-    )))
+    let entries: Vec<Entry> = serde_json::from_str(entries)?;
+    let local: Vec<Local> = serde_json::from_str(local)?;
+
+    Ok(json(&resume::plan(&entries, &local, verified)))
 }
 
 /// The JSON `AcceptedFile[]` for a JSON `Plan` under a JSON `ConflictPolicy`.
 #[wasm_bindgen(js_name = acceptPlan)]
 pub fn accept_plan(plan: &str, policy: &str) -> Result<String, JsError> {
     let plan: resume::Plan = serde_json::from_str(plan)?;
+
     Ok(json(&plan.accept(serde_json::from_str(policy)?)))
-}
-
-/// JSON `[TopEntry[], number[]]`: the top-level entries of a valid offer, and the one each entry lies in.
-#[wasm_bindgen(js_name = topEntries)]
-pub fn top_entries(entries: &str) -> Result<String, JsError> {
-    Ok(json(&progress::top_entries(
-        &serde_json::from_str::<Vec<_>>(entries)?,
-    )))
-}
-
-/// JSON `number[]`: bytes of each top-level entry already present once `files` are accepted.
-#[wasm_bindgen(js_name = presentBytes)]
-pub fn present_bytes(entries: &str, files: &str) -> Result<String, JsError> {
-    let entries: Vec<_> = serde_json::from_str(entries)?;
-    Ok(json(&progress::present(
-        &entries,
-        &serde_json::from_str::<Vec<_>>(files)?,
-    )))
 }
 
 #[cfg(test)]
@@ -359,14 +411,19 @@ mod bindings {
     use std::{env, fs, path::Path};
 
     use fsend_proto::{
-        code::NAMEPLATE_LEN,
+        code::{Owner, SERVED_CODE_LEN},
         pairing::{ConnectionInfo, Sealed},
         peer::{
-            AcceptedFile, Cancel, CheckedFile, Entry, ErrorReport, Hello,
-            progress::TopEntry,
-            resume::{Conflict, ConflictPolicy, Local, Plan},
+            self, Cancel, ErrorReport, Node,
+            checksum::Digest,
+            limits,
+            resume::{Conflict, ConflictPolicy, Plan},
         },
-        relay::{ClientMessage, ErrorCode, Transport, VERSION},
+        relay::{
+            self, ClientMessage, DECIDE_TIMEOUT, FIRST_RETRY, IceServer, LAST_RETRY, MAX_RECEIVERS,
+            SERVE_TIME, Transport, VERSION, WRONG_CODES, WRONG_CODES_PER_SEC,
+        },
+        stats::{Platform, Report, Route},
     };
     use ts_rs::{Config, TS};
 
@@ -379,54 +436,67 @@ mod bindings {
         let cfg = Config::new().with_large_int("number");
         let decls = [
             Nameplate::decl(&cfg),
+            Owner::decl(&cfg),
             ClientMessage::decl(&cfg),
             ServerMessage::decl(&cfg),
-            ErrorCode::decl(&cfg),
+            IceServer::decl(&cfg),
+            relay::Error::decl(&cfg),
             Transport::decl(&cfg),
             Sealed::decl(&cfg),
             ConnectionInfo::decl(&cfg),
             PairingError::decl(&cfg),
             ParsedCode::decl(&cfg),
+            ServedCode::decl(&cfg),
             CodeError::decl(&cfg),
             SenderMessage::decl(&cfg),
             ReceiverMessage::decl(&cfg),
-            Hello::decl(&cfg),
             Cancel::decl(&cfg),
             ErrorReport::decl(&cfg),
+            Offer::decl(&cfg),
+            Node::decl(&cfg),
+            Algorithm::decl(&cfg),
             Entry::decl(&cfg),
+            Digest::decl(&cfg),
             AcceptedFile::decl(&cfg),
             CheckedFile::decl(&cfg),
             Fingerprint::decl(&cfg),
             peer::ErrorCode::decl(&cfg),
-            TopEntry::decl(&cfg),
             Local::decl(&cfg),
             ConflictPolicy::decl(&cfg),
             Conflict::decl(&cfg),
             Plan::decl(&cfg),
+            Report::decl(&cfg),
+            Platform::decl(&cfg),
+            Route::decl(&cfg),
         ];
         let header = format!(
             "// Generated by `cargo test -p fsend-proto-wasm`. Do not edit.\n\n\
              export const RELAY_VERSION = {VERSION};\n\
              export const CODE_LENGTH = {};\n\
-             export const NAMEPLATE_LENGTH = {NAMEPLATE_LEN};\n\
-             export const PEER_VERSION = {};\n\
-             export const PEER_MIN_VERSION = {};\n\
-             export const RECV_WINDOW = {};\n\
-             export const MIN_RECV_WINDOW = {};\n\
+             export const SERVED_CODE_LENGTH = {SERVED_CODE_LEN};\n\
+             export const MAX_RECEIVERS = {MAX_RECEIVERS};\n\
+             export const SERVE_TIME_MS = {};\n\
+             export const DECIDE_TIMEOUT_MS = {};\n\
+             export const WRONG_CODES = {WRONG_CODES};\n\
+             export const WRONG_CODES_PER_SEC = {WRONG_CODES_PER_SEC};\n\
+             export const FIRST_RETRY_MS = {};\n\
+             export const LAST_RETRY_MS = {};\n\
+             export const WINDOW = {};\n\
+             export const MIN_WINDOW = {};\n\
              export const ACK_STEP = {};\n\
              export const ACK_INTERVAL_MS = {};\n\
-             export const HELLO_TIMEOUT_MS = {};\n\
              export const IDLE_TIMEOUT_MS = {};\n\
              export const GOODBYE_TIMEOUT_MS = {};\n\
              export const MAX_BLOCK_BYTES = {};\n",
             fsend_proto::code::CODE_LEN,
-            peer::VERSION,
-            peer::MIN_VERSION,
-            limits::RECV_WINDOW,
-            limits::MIN_RECV_WINDOW,
+            SERVE_TIME.as_millis(),
+            DECIDE_TIMEOUT.as_millis(),
+            FIRST_RETRY.as_millis(),
+            LAST_RETRY.as_millis(),
+            limits::WINDOW,
+            limits::MIN_WINDOW,
             limits::ACK_STEP,
             limits::ACK_INTERVAL.as_millis(),
-            limits::HELLO_TIMEOUT.as_millis(),
             limits::IDLE_TIMEOUT.as_millis(),
             limits::GOODBYE_TIMEOUT.as_millis(),
             limits::MAX_BLOCK_BYTES,

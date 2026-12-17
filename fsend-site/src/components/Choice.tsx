@@ -9,14 +9,14 @@ interface ChoiceOption<T> {
 }
 
 interface ChoiceProps<T> {
-    /// Names the group for screen readers.
+    /** Names the group for screen readers. */
     label: string;
     options: ChoiceOption<T>[];
     value: T;
     onChange: (value: T) => void;
 }
 
-/// Radio buttons drawn as a row of buttons; the selected one takes the page's accent.
+/** Radio buttons drawn as a row of buttons, the selected one in the page's accent. */
 export function Choice<T extends string>(props: ChoiceProps<T>) {
     return (
         <div role="radiogroup" aria-label={props.label} class="grid grid-cols-2 gap-2.5">

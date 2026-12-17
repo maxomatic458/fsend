@@ -9,3 +9,5 @@ secring.*
 
 publish-apt.sh
 docs/PROTOCOL.md
+CLAUDE.md
+.env
