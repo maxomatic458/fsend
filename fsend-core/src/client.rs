@@ -104,7 +104,6 @@ impl Client {
 
     /// Tells the server how many bytes arrived and how, and nothing else. Failures are ignored.
     async fn report(&self, report: Report) {
-        use_ring();
         let sent = reqwest::Client::new()
             .post(endpoint(&self.server_url, stats::PATH))
             .json(&report)
@@ -116,13 +115,6 @@ impl Client {
             tracing::debug!("the stats report failed: {error}");
         }
     }
-}
-
-/// Makes ring the TLS provider, as for iroh. Deprecated for lacking post-quantum key
-/// exchange, which aws-lc-rs has, but that needs a C toolchain on every release target.
-#[allow(deprecated)]
-pub(crate) fn use_ring() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// Connects over `relay` once the receiver accepts, then sends.

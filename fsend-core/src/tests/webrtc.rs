@@ -174,14 +174,9 @@ mod cloudflare {
         std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
     }
 
-    fn http() -> reqwest::Client {
-        crate::client::use_ring();
-        reqwest::Client::new()
-    }
-
     /// Fresh TURN credentials.
     async fn turn() -> IceServer {
-        let generated: serde_json::Value = http()
+        let generated: serde_json::Value = reqwest::Client::new()
             .post(format!(
                 "{API}/{}/credentials/generate-ice-servers",
                 env(KEY_ID)
@@ -205,7 +200,7 @@ mod cloudflare {
 
     async fn revoke(server: &IceServer) {
         let username = server.username.as_deref().unwrap();
-        http()
+        reqwest::Client::new()
             .post(format!(
                 "{API}/{}/credentials/{username}/revoke",
                 env(KEY_ID)

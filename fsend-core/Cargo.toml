@@ -15,10 +15,9 @@ fsend-proto.workspace = true
 async-trait = "0.1.92"
 bytes = "1.12.2"
 futures-util = "0.3.34"
-iroh = "1.7.0"
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
-rtc = "0.21.3"
-rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
+iroh = { version = "1.7.0", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+rtc = { version = "0.21.3", default-features = false, features = ["crypto-aws-lc-rs"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "macros", "net", "fs", "sync", "io-util"] }
@@ -27,7 +26,7 @@ tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
 tracing.workspace = true
 url = "2.5.9"
-webrtc = "0.21.3"
+webrtc = { version = "0.21.3", default-features = false, features = ["runtime-tokio", "crypto-aws-lc-rs"] }
 
 [dev-dependencies]
 fsend-server = { path = "../fsend-server" }

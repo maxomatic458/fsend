@@ -166,9 +166,6 @@ impl Turn {
     /// Starts watching the usage.
     /// # PANICS: if the HTTP client cannot be built.
     pub(crate) fn new(config: TurnConfig) -> Arc<Self> {
-        // Deprecated for lacking post-quantum key exchange, kept as for fsend-core.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
