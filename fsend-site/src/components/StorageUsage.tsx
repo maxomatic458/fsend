@@ -4,13 +4,13 @@ import { Button } from "./Button";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 interface StorageUsageProps {
-    /// Bytes kept, null while unknown.
+    /** Bytes kept, null while unknown. */
     used: number | null;
-    /// False when the storage is in use elsewhere and was left alone.
+    /** False when the storage is in use elsewhere and was left alone. */
     onClear: () => Promise<boolean>;
 }
 
-/// What fsend keeps in the browser's storage, with a way to delete it.
+/** What fsend keeps in the browser's storage, with a way to delete it. */
 export function StorageUsage(props: StorageUsageProps) {
     const [confirming, setConfirming] = createSignal(false);
     const [clearing, setClearing] = createSignal(false);

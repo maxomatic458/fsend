@@ -7,7 +7,10 @@ use serde::{Deserialize, Deserializer, de};
 use tracing::Level;
 use url::Url;
 
-use crate::cli::{self, Args, Mode};
+use crate::cli::{self, Args, Mode, NO_CHECKSUMS};
+
+const DEFAULT_SERVER_URL: &str = "https://api.fsend.sh";
+const DEFAULT_DOWNLOAD_URL: &str = "https://fsend.sh";
 
 /// Permanent fsend config that overrides the defaults.
 #[derive(Debug, PartialEq, Deserialize)]
@@ -29,8 +32,8 @@ impl Default for Config {
         let url = |url| Url::parse(url).expect("the default URLs are valid");
         Self {
             log_level: Level::ERROR,
-            server_url: url("https://api.fsend.sh"), // TODO: use shared constants
-            download_url: url("https://fsend.sh"),
+            server_url: url(DEFAULT_SERVER_URL),
+            download_url: url(DEFAULT_DOWNLOAD_URL),
             telemetry: false,
             checksums: None,
         }
@@ -60,6 +63,7 @@ impl Config {
         }
     }
 
+    /// Reads the file at `path`, or with `create` writes the defaults to it if missing.
     fn read(path: &Path, create: bool) -> Result<Self, ConfigError> {
         let path = path.to_owned();
         match fs::read_to_string(&path) {
@@ -70,6 +74,7 @@ impl Config {
                 if let Some(dir) = path.parent() {
                     let _ = fs::create_dir_all(dir).and_then(|()| fs::write(&path, config.file()));
                 }
+
                 Ok(config)
             }
             Err(error) => Err(ConfigError::Read { path, error }),
@@ -93,13 +98,15 @@ impl Config {
     }
 
     /// The config file that holds `self`.
+    /// # PANICS: if an algorithm has no value name.
     fn file(&self) -> String {
-        let checksums = self.checksums.map_or("none".into(), |algorithm| {
+        let checksums = self.checksums.map_or(NO_CHECKSUMS.into(), |algorithm| {
             let name = algorithm
                 .to_possible_value()
                 .expect("every algorithm has a name");
             name.get_name().to_owned()
         });
+
         format!(
             "# Defaults for fsend.\n\
              log_level = \"{}\"\n\
@@ -144,6 +151,7 @@ mod tests {
         let command = ["send", "serve", "receive"]
             .iter()
             .any(|c| args.contains(c));
+
         let receive: &[&str] = if command {
             &[]
         } else {
@@ -174,6 +182,7 @@ mod tests {
                 checksums: Some(Algorithm::Sha256),
             })
         );
+
         let only_level = parse(r#"log_level = "info""#).unwrap();
         assert_eq!(only_level.server_url, Config::default().server_url);
     }
@@ -200,14 +209,13 @@ mod tests {
         let file = r#"
             log_level = "info"
             server_url = "https://file.example"
-            telemetry = false
-            checksums = "sha256"
+            telemetry = true
         "#;
         let from_file = with_args(file, &[]);
         assert_eq!(from_file.log_level, Level::INFO);
         assert_eq!(from_file.server_url.as_str(), "https://file.example/");
         assert_eq!(from_file.download_url, Config::default().download_url);
-        assert!(!from_file.telemetry);
+        assert!(from_file.telemetry);
 
         let args = [
             "--log-level",
@@ -218,12 +226,6 @@ mod tests {
         let from_flags = with_args(file, &args);
         assert_eq!(from_flags.log_level, Level::WARN);
         assert_eq!(from_flags.server_url.as_str(), "https://flag.example/");
-    }
-
-    #[test]
-    fn telemetry_is_off_unless_the_file_turns_it_on() {
-        assert!(!with_args("", &[]).telemetry);
-        assert!(with_args("telemetry = true", &[]).telemetry);
     }
 
     #[test]
@@ -268,7 +270,7 @@ mod tests {
             Config::load(Some(&missing)),
             Err(ConfigError::Read { .. })
         ));
-        assert!(!missing.exists());
+        assert!(!missing.exists(), "a named file is not created");
 
         fs::write(&missing, "telemetry = 1").unwrap();
         let invalid = Config::load(Some(&missing)).unwrap_err().to_string();

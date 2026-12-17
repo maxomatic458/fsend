@@ -23,7 +23,7 @@ export { Role } from "./pkg/fsend_proto_wasm";
 
 let loading: Promise<unknown> | undefined;
 
-/** Loads the wasm module; every other export needs it loaded. */
+/** Loads the wasm module, which every other export needs. */
 export async function loadProto(): Promise<void> {
     // A failed load is tried again next time.
     await (loading ??= init().catch((err) => {
@@ -50,7 +50,7 @@ export const newServeKey = (): string => wasm.newServeKey();
 /** The code `key` serves, and the owner that shows the relay. Throws on an invalid key. */
 export const servedCode = (key: string): ServedCode => JSON.parse(wasm.servedCode(key));
 
-/** A relay text frame; throws unless it is a valid `ServerMessage`. */
+/** A relay text frame. Throws unless it is a valid `ServerMessage`. */
 export const parseServerMessage = (text: string): ServerMessage =>
     JSON.parse(wasm.parseServerMessage(text));
 
@@ -80,7 +80,7 @@ function pairing<T>(call: () => T): T {
     }
 }
 
-/** SPAKE2 for a code; takes and returns whole relay frames, like {@link Channel}. */
+/** SPAKE2 for a code. Takes and returns whole relay frames, like {@link Channel}. */
 export class Pake {
     private constructor(private inner: wasm.Pake) {}
 
@@ -98,7 +98,7 @@ export class Pake {
     }
 }
 
-/** Seals messages for the peer and opens theirs, in order; a large one takes several frames. */
+/** Seals messages for the peer and opens theirs, in order. A large one takes several frames. */
 export class Channel {
     constructor(private inner: wasm.Channel) {}
 
@@ -121,7 +121,7 @@ export class Channel {
 /** A message of either side. */
 export type PeerMessage = SenderMessage | ReceiverMessage;
 
-/** One control frame of `message`; throws unless `from` sends it. */
+/** One control frame of `message`. Throws unless `from` sends it. */
 export const encodeFrame = (message: PeerMessage, from: wasm.Role): Bytes =>
     wasm.encodeFrame(JSON.stringify(message), from) as Bytes;
 
@@ -137,7 +137,7 @@ export class FrameDecoder<M extends PeerMessage> {
         this.inner.push(data);
     }
 
-    /** The next complete message; throws on a malformed frame or a message `from` does not send. */
+    /** The next complete message. Throws on a malformed frame or a message `from` does not send. */
     next(): M | undefined {
         const message = this.inner.nextMessage();
         return message === undefined ? undefined : JSON.parse(message);
@@ -170,7 +170,7 @@ export class BlockDecoder {
         return this.inner.partial();
     }
 
-    /** The file bytes of the next complete block; throws on a malformed one. */
+    /** The file bytes of the next complete block. Throws on a malformed one. */
     next(): Bytes | undefined {
         return this.inner.nextBlock() as Bytes | undefined;
     }
@@ -189,6 +189,7 @@ export class Progress {
         const flat = this.inner.advance(n);
         const steps: [number, number][] = [];
         for (let i = 0; i < flat.length; i += 2) steps.push([flat[i], flat[i + 1]]);
+
         return steps;
     }
 }
@@ -208,7 +209,7 @@ export class Hasher {
         this.inner.update(data);
     }
 
-    /** The digest as lowercase hex; the hasher is spent. */
+    /** The digest as lowercase hex. The hasher is spent. */
     finish(): string {
         return this.inner.finish();
     }
@@ -217,11 +218,11 @@ export class Hasher {
 /** Throws unless `offer` follows the offer rules. */
 export const validateOffer = (offer: Offer): void => wasm.validateOffer(JSON.stringify(offer));
 
-/** The sealed plaintext of `offer`; throws unless it follows the offer rules. */
+/** The sealed plaintext of `offer`. Throws unless it follows the offer rules. */
 export const encodeOffer = (offer: Offer): Bytes =>
     wasm.encodeOffer(JSON.stringify(offer)) as Bytes;
 
-/** Every entry of `offer` with its path, each folder before what it holds; an entry's id is its index. */
+/** Every entry of `offer` with its path, each folder before what it holds. An entry's id is its index. */
 export const flattenOffer = (offer: Offer): Entry[] =>
     JSON.parse(wasm.flattenOffer(JSON.stringify(offer)));
 

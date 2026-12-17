@@ -11,7 +11,7 @@ const page = (Component: () => JSX.Element) => () => (
     </Layout>
 );
 
-/// Shared by the client router and the build-time prerender.
+/** Shared by the client router and the build-time prerender. */
 export const routes = [
     { path: "/", component: page(HomePage) },
     { path: "/send", component: page(SendPage) },

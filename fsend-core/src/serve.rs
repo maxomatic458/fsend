@@ -71,9 +71,10 @@ impl Client {
         let offered = Offered {
             code: &code,
             outgoing,
-            files: offered_files(outgoing).into(),
+            files: outgoing.files().into(),
             compress: options.compress,
         };
+
         // Boxed, as is each receiver's transfer: they make large futures.
         let serving = relay::serve(&self.server_url, key);
         let serving = cancellable(&cancel, Box::pin(serving)).await?;
@@ -96,6 +97,7 @@ impl Client {
             }
             on_event(ServeEvent::Finished(receiver, result));
         };
+
         let ended = loop {
             tokio::select! {
                 () = cancel.cancelled() => break Err(Error::Cancelled),
@@ -104,6 +106,7 @@ impl Client {
                     if matches!(result, Err(Error::Pairing(PairingError::WrongCode))) {
                         wrong_codes.count();
                     }
+
                     finished(receiver, &result);
                     if let Err(Error::Changed(_)) = result {
                         break result;
@@ -124,6 +127,7 @@ impl Client {
                             let _ = listener.decline(id).await;
                             continue;
                         }
+
                         joined += 1;
                         on_event(ServeEvent::Joined(joined));
                         let cancel = cancel.child_token();
@@ -140,10 +144,12 @@ impl Client {
                 },
             }
         };
+
         drop(listener);
         while let Some((receiver, result)) = transfers.next().await {
             finished(receiver, &result);
         }
+
         ended
     }
 
@@ -168,6 +174,7 @@ impl Client {
             let attach = relay::attach(&self.server_url, &self.app, code, id, outgoing);
             Ok(tokio::try_join!(attach, unchanged(offered.files.clone()))?.0)
         };
+
         let result = match cancellable(&cancel, Box::pin(pairing)).await {
             Ok(relay) => {
                 let decide = Some(DECIDE_TIMEOUT);
@@ -175,6 +182,7 @@ impl Client {
             }
             Err(error) => Err(error),
         };
+
         (receiver, result)
     }
 }
@@ -188,15 +196,6 @@ struct Offered<'a> {
     compress: bool,
 }
 
-/// Each offered file's source and size.
-fn offered_files(outgoing: &Outgoing) -> Vec<(PathBuf, u64)> {
-    let entries = outgoing.offer.flatten();
-    (entries.iter().zip(&outgoing.sources))
-        .filter(|(entry, _)| !entry.is_dir())
-        .map(|(entry, source)| (source.clone(), entry.size()))
-        .collect()
-}
-
 /// Fails on the first of `files` that is gone or no longer its offered size.
 async fn unchanged(files: Arc<[(PathBuf, u64)]>) -> Result<(), Error> {
     let check = move || {
@@ -206,8 +205,10 @@ async fn unchanged(files: Arc<[(PathBuf, u64)]>) -> Result<(), Error> {
                 _ => return Err(Error::Changed(path.clone())),
             }
         }
+
         Ok(())
     };
+
     tokio::task::spawn_blocking(check)
         .await
         .map_err(|_| Error::Internal("checking the files failed"))?
@@ -239,6 +240,7 @@ impl Listener {
             sleep(retry).await;
             relay::serve(&server_url, &key).await
         };
+
         Self::Down {
             retry,
             serving: Box::pin(serving),

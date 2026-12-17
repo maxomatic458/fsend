@@ -8,12 +8,12 @@ import {
 } from "./webrtc";
 import { loadProto, parseCode, type Bytes, type ConnectionInfo, type Offer } from "../proto";
 
-/// A live connection to the peer.
+/** A live connection to the peer. */
 export interface Link {
     controlChannel: RTCDataChannel;
     dataChannel: RTCDataChannel;
     pc: RTCPeerConnection;
-    /// Rejects once the peer is gone.
+    /** Rejects once the peer is gone. */
     disconnected: Promise<never>;
     close(): void;
 }
@@ -26,6 +26,7 @@ function sdpOf(info: ConnectionInfo): string {
     if (info.type !== "web_rtc") {
         throw new Error("The peer sent connection details for another transport");
     }
+
     return info.sdp;
 }
 
@@ -35,6 +36,7 @@ function assemble(
     dataChannel: RTCDataChannel,
 ): Link {
     const watcher = watchDisconnect(pc, [controlChannel, dataChannel]);
+
     return {
         controlChannel,
         dataChannel,
@@ -65,7 +67,7 @@ export interface SenderSessionHooks extends ConnectHooks {
     onCode(code: string, expiresInSecs: number): void;
 }
 
-/** Runs `connect`, closing `pc` if it fails or is cancelled; once connected, the transfer tells the peer instead. */
+/** Runs `connect`, closing `pc` if it fails or is cancelled. Once connected, the transfer tells the peer instead. */
 async function settingUp<T>(
     pc: RTCPeerConnection,
     abort: AbortSignal,
@@ -73,6 +75,7 @@ async function settingUp<T>(
 ): Promise<T> {
     const closeOnAbort = () => pc.close();
     abort.addEventListener("abort", closeOnAbort);
+
     try {
         return await connect();
     } catch (err) {
@@ -91,6 +94,7 @@ export async function openSenderSession(
 ): Promise<Link> {
     await loadProto();
     const relay = await Relay.connect(abort);
+
     try {
         await relay.pairAsSender(plaintext, hooks.onCode);
         return await connectSender(relay, abort, hooks);
@@ -108,6 +112,7 @@ export async function attachSenderSession(
     hooks: ConnectHooks,
 ): Promise<Link> {
     const relay = await Relay.connect(abort);
+
     try {
         await relay.attach(code, id, plaintext);
         return await connectSender(relay, abort, hooks);
@@ -121,6 +126,7 @@ async function connectSender(relay: Relay, abort: AbortSignal, hooks: ConnectHoo
     hooks.onOffered();
     // Ready to connect once accepted. None of it reaches the receiver before.
     const offerer = createOfferer(relay.iceServers);
+
     let prepared;
     try {
         const answer = await relay.answer();
@@ -137,6 +143,7 @@ async function connectSender(relay: Relay, abort: AbortSignal, hooks: ConnectHoo
 
     const { connection, offerSdp } = prepared;
     const { pc, controlChannel, dataChannel } = connection;
+
     return settingUp(pc, abort, async () => {
         relay.sendConnection(webRtcInfo(offerSdp));
         await applyAnswer(pc, sdpOf(await relay.connection()));
@@ -145,7 +152,7 @@ async function connectSender(relay: Relay, abort: AbortSignal, hooks: ConnectHoo
     });
 }
 
-/** Joins the session of `code`; returns the paired relay and the sender's offer. */
+/** Joins the session of `code`. Returns the paired relay and the sender's offer. */
 export async function pairReceiver(
     code: string,
     abort: AbortSignal,
@@ -155,6 +162,7 @@ export async function pairReceiver(
     if ("error" in parsed) throw new Error(`Invalid code: ${parsed.message}`);
 
     const relay = await Relay.connect(abort);
+
     try {
         return { relay, offer: await relay.pairAsReceiver(parsed.code) };
     } catch (err) {
@@ -169,6 +177,7 @@ export async function connectReceiver(relay: Relay, abort: AbortSignal): Promise
         relay.accept();
         const answerer = await createAnswerer(sdpOf(await relay.connection()), relay.iceServers);
         const { pc } = answerer;
+
         return await settingUp(pc, abort, async () => {
             relay.sendConnection(webRtcInfo(answerer.answerSdp));
             // The channels only arrive once the peers connect, which may never happen.
@@ -179,6 +188,7 @@ export async function connectReceiver(relay: Relay, abort: AbortSignal): Promise
                 abort,
             );
             const { controlChannel, dataChannel } = await channels;
+
             return assemble(pc, controlChannel, dataChannel);
         });
     } finally {

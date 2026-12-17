@@ -1,8 +1,9 @@
 import { crc32, type Entry, type Node } from "../proto";
+import { PATH_SEPARATOR, joinPath } from "./tree";
 
 /** A file of a zip, or a folder without `data`. */
 export interface ZipEntry {
-    /** Its path, parts joined with `/`. */
+    /** Its path, parts joined by {@link joinPath}. */
     name: string;
     data?: Blob;
     crc?: number;
@@ -14,11 +15,36 @@ export const zipName = (tops: Node[]): string =>
 
 const MAX_U16 = 0xffff;
 const MAX_U32 = 0xffffffff;
+const U32_RANGE = 2 ** 32;
+
+const LOCAL_HEADER_SIG = 0x04034b50;
+const CENTRAL_HEADER_SIG = 0x02014b50;
+const ZIP64_END_SIG = 0x06064b50;
+const ZIP64_LOCATOR_SIG = 0x07064b50;
+const END_SIG = 0x06054b50;
+
+/** Versions needed to extract: 2.0 for plain entries, 4.5 for zip64. */
+const VERSION_PLAIN = 20;
+const VERSION_ZIP64 = 45;
 const UTF8_NAMES = 0x0800;
-/** Made by version 4.5 (zip64) on Unix, so the modes below apply. */
-const MADE_BY = (3 << 8) | 45;
-const FILE_MODE = 0o100644 * 0x10000;
-const DIR_MODE = 0o40755 * 0x10000 + 0x10;
+const UNIX = 3;
+/** Made by zip64 on Unix, so the modes below apply. */
+const MADE_BY = (UNIX << 8) | VERSION_ZIP64;
+/** Unix modes sit in the high half of the external attributes. */
+const UNIX_MODE_SHIFT = 0x10000;
+const MSDOS_DIRECTORY = 0x10;
+const FILE_MODE = 0o100644 * UNIX_MODE_SHIFT;
+const DIR_MODE = 0o40755 * UNIX_MODE_SHIFT + MSDOS_DIRECTORY;
+
+const ZIP64_EXTRA_TAG = 0x0001;
+/** Bytes of an extra field's tag and size. */
+const EXTRA_HEADER_BYTES = 4;
+/** Bytes of a zip64 extra field's sizes, and of its offset. */
+const ZIP64_SIZES_BYTES = 16;
+const ZIP64_OFFSET_BYTES = 8;
+/** Bytes of the zip64 end record after its size field. */
+const ZIP64_END_RECORD_BYTES = 44;
+const DOS_EPOCH_YEAR = 1980;
 
 /** Little-endian fields, written in order. */
 class Fields {
@@ -36,7 +62,7 @@ class Fields {
     }
 
     u64(value: number): this {
-        return this.u32(value % 2 ** 32).u32(Math.floor(value / 2 ** 32));
+        return this.u32(value % U32_RANGE).u32(Math.floor(value / U32_RANGE));
     }
 
     raw(data: Uint8Array): this {
@@ -53,7 +79,7 @@ class Fields {
 function dos(at: Date): [number, number] {
     return [
         (at.getHours() << 11) | (at.getMinutes() << 5) | (at.getSeconds() >> 1),
-        ((at.getFullYear() - 1980) << 9) | ((at.getMonth() + 1) << 5) | at.getDate(),
+        ((at.getFullYear() - DOS_EPOCH_YEAR) << 9) | ((at.getMonth() + 1) << 5) | at.getDate(),
     ];
 }
 
@@ -67,18 +93,19 @@ export function zipBlob(entries: ZipEntry[], modified = new Date()): Blob {
     const parts: BlobPart[] = [];
     const central = new Fields();
     let offset = 0;
+
     for (const entry of entries) {
         const folder = entry.data === undefined;
-        const name = encoder.encode(folder ? `${entry.name}/` : entry.name);
+        const name = encoder.encode(folder ? `${entry.name}${PATH_SEPARATOR}` : entry.name);
         const size = entry.data?.size ?? 0;
         const crc = entry.crc ?? 0;
         // Zip64 extra fields carry what does not fit in 32 bits.
         const big = size >= MAX_U32;
         const far = offset >= MAX_U32;
-        const version = big || far ? 45 : 20;
+        const version = big || far ? VERSION_ZIP64 : VERSION_PLAIN;
 
         const local = new Fields()
-            .u32(0x04034b50)
+            .u32(LOCAL_HEADER_SIG)
             .u16(version)
             .u16(UTF8_NAMES)
             .u16(0)
@@ -88,16 +115,17 @@ export function zipBlob(entries: ZipEntry[], modified = new Date()): Blob {
             .u32(big ? MAX_U32 : size)
             .u32(big ? MAX_U32 : size)
             .u16(name.length)
-            .u16(big ? 20 : 0)
+            .u16(big ? EXTRA_HEADER_BYTES + ZIP64_SIZES_BYTES : 0)
             .raw(name);
-        if (big) local.u16(0x0001).u16(16).u64(size).u64(size);
+        if (big) local.u16(ZIP64_EXTRA_TAG).u16(ZIP64_SIZES_BYTES).u64(size).u64(size);
+
         const header = local.done();
         parts.push(header);
         if (entry.data) parts.push(entry.data);
 
-        const extra = (big ? 16 : 0) + (far ? 8 : 0);
+        const extra = (big ? ZIP64_SIZES_BYTES : 0) + (far ? ZIP64_OFFSET_BYTES : 0);
         central
-            .u32(0x02014b50)
+            .u32(CENTRAL_HEADER_SIG)
             .u16(MADE_BY)
             .u16(version)
             .u16(UTF8_NAMES)
@@ -108,7 +136,7 @@ export function zipBlob(entries: ZipEntry[], modified = new Date()): Blob {
             .u32(big ? MAX_U32 : size)
             .u32(big ? MAX_U32 : size)
             .u16(name.length)
-            .u16(extra > 0 ? extra + 4 : 0)
+            .u16(extra > 0 ? extra + EXTRA_HEADER_BYTES : 0)
             .u16(0)
             .u16(0)
             .u16(0)
@@ -116,10 +144,11 @@ export function zipBlob(entries: ZipEntry[], modified = new Date()): Blob {
             .u32(far ? MAX_U32 : offset)
             .raw(name);
         if (extra > 0) {
-            central.u16(0x0001).u16(extra);
+            central.u16(ZIP64_EXTRA_TAG).u16(extra);
             if (big) central.u64(size).u64(size);
             if (far) central.u64(offset);
         }
+
         offset += header.length + size;
     }
 
@@ -127,22 +156,23 @@ export function zipBlob(entries: ZipEntry[], modified = new Date()): Blob {
     const count = entries.length;
     const end = new Fields();
     if (count >= MAX_U16 || offset >= MAX_U32 || directory.length >= MAX_U32) {
-        end.u32(0x06064b50)
-            .u64(44)
+        end.u32(ZIP64_END_SIG)
+            .u64(ZIP64_END_RECORD_BYTES)
             .u16(MADE_BY)
-            .u16(45)
+            .u16(VERSION_ZIP64)
             .u32(0)
             .u32(0)
             .u64(count)
             .u64(count)
             .u64(directory.length)
             .u64(offset)
-            .u32(0x07064b50)
+            .u32(ZIP64_LOCATOR_SIG)
             .u32(0)
             .u64(offset + directory.length)
             .u32(1);
     }
-    end.u32(0x06054b50)
+
+    end.u32(END_SIG)
         .u16(0)
         .u16(0)
         .u16(Math.min(count, MAX_U16))
@@ -150,6 +180,7 @@ export function zipBlob(entries: ZipEntry[], modified = new Date()): Blob {
         .u32(Math.min(directory.length, MAX_U32))
         .u32(Math.min(offset, MAX_U32))
         .u16(0);
+
     return new Blob([...parts, directory, end.done()], {
         type: "application/zip",
     });
@@ -159,9 +190,11 @@ export function zipBlob(entries: ZipEntry[], modified = new Date()): Blob {
 async function crcOf(blob: Blob): Promise<number> {
     let crc = 0;
     const reader = blob.stream().getReader();
+
     for (;;) {
         const { done, value } = await reader.read();
         if (done) return crc;
+
         crc = crc32(value, crc);
     }
 }
@@ -173,12 +206,12 @@ export class Checksums {
 
     /** A file written whole, from `offset` on. */
     whole(path: string[], offset: number, data: Uint8Array): void {
-        if (offset === 0) this.done.set(path.join("/"), crc32(data, 0));
+        if (offset === 0) this.done.set(joinPath(path), crc32(data, 0));
     }
 
-    /** A file written in pieces from `offset` on; one resumed midway gets no checksum here. */
+    /** A file written in pieces from `offset` on. One resumed midway gets no checksum here. */
     begin(path: string[], offset: number): void {
-        this.current = offset === 0 ? { path: path.join("/"), crc: 0 } : undefined;
+        this.current = offset === 0 ? { path: joinPath(path), crc: 0 } : undefined;
     }
 
     update(data: Uint8Array): void {
@@ -195,6 +228,7 @@ export class Checksums {
         const missing = [...blobs].filter(([name]) => !this.done.has(name));
         const total = missing.reduce((n, [, blob]) => n + blob.size, 0);
         let read = 0;
+
         for (const [name, blob] of missing) {
             this.done.set(name, await crcOf(blob));
             read += blob.size;
@@ -215,9 +249,11 @@ export async function zipOffer(
     onProgress?: (percent: number) => void,
 ): Promise<Blob> {
     await checksums.fill(blobs, onProgress);
+
     return zipBlob(
         entries.map((entry) => {
-            const name = entry.path.join("/");
+            const name = joinPath(entry.path);
+
             return entry.kind === "dir"
                 ? { name }
                 : { name, data: blobs.get(name), crc: checksums.get(name) };

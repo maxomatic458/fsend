@@ -3,7 +3,7 @@ import { FiArrowLeft } from "solid-icons/fi";
 
 function StepIndicator(props: {
     steps: string[];
-    // Zero-based index of the step in progress.
+    /** Zero-based index of the step in progress. */
     current: number;
 }) {
     return (

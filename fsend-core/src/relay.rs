@@ -18,7 +18,7 @@ use crate::{Error, Timeout};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// For each signal from the peer.
 const PEER_TIMEOUT: Duration = Duration::from_secs(60);
-/// For the receiver's user; the relay's deadline comes first.
+/// For the receiver's user. The relay's deadline comes first.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// For anything from the relay while serving, pings included. It pings every 20 seconds.
 const RELAY_SILENCE: Duration = Duration::from_secs(60);
@@ -71,6 +71,7 @@ pub async fn pair_as_sender(
         },
     )
     .await?;
+
     let ServerMessage::Created {
         nameplate,
         expires_in,
@@ -98,6 +99,7 @@ async fn offer(
     let mut relay = handshake(ws, code, Role::Sender, paired, app).await?;
     let frames = relay.channel.seal_plaintext(&outgoing.encoded);
     relay.send_frames(frames).await?;
+
     Ok(relay)
 }
 
@@ -119,6 +121,7 @@ pub async fn serve(server_url: &Url, key: &ServeKey) -> Result<Serving, Error> {
         },
     )
     .await?;
+
     match recv_message(&mut ws, CONNECT_TIMEOUT).await? {
         ServerMessage::Serving {
             nameplate,
@@ -144,6 +147,7 @@ impl Serving {
                 }
             }
         };
+
         match next.await? {
             Frame::Message(ServerMessage::Incoming { id }) => Ok(id),
             _ => Err(protocol("expected incoming")),
@@ -172,6 +176,7 @@ pub async fn attach(
         id,
     };
     send(&mut ws, &attach).await?;
+
     offer(ws, code, app, outgoing, CONNECT_TIMEOUT).await
 }
 
@@ -191,12 +196,14 @@ pub async fn pair_as_receiver(
         },
     )
     .await?;
+
     let paired = recv_paired(&mut ws, CONNECT_TIMEOUT).await?;
     let mut relay = handshake(ws, code, Role::Receiver, paired, app).await?;
     let Sealed::Offer(offer) = relay.recv_sealed(PEER_TIMEOUT).await? else {
         return Err(protocol("expected an offer"));
     };
     offer::validate(&offer).map_err(Error::InvalidOffer)?;
+
     Ok((relay, offer))
 }
 
@@ -214,6 +221,7 @@ async fn handshake(
     let Some(Signal::Pake(peer_message)) = Signal::decode(&peer_message) else {
         return Err(PairingError::UnexpectedSignal.into());
     };
+
     let channel = pake.finish(&peer_message, role)?;
     let Paired {
         transport,
@@ -235,6 +243,7 @@ async fn handshake(
         return Err(protocol("expected a confirm message"));
     };
     tracing::info!("paired with {app} via {transport:?}");
+
     Ok(relay)
 }
 
@@ -277,6 +286,7 @@ impl Relay {
         for frame in frames {
             send_frame(&mut self.ws, frame).await?;
         }
+
         Ok(())
     }
 
@@ -295,6 +305,7 @@ impl Relay {
 pub(crate) fn endpoint(server_url: &Url, path: &str) -> Url {
     let mut url = server_url.clone();
     url.set_path(&format!("{}{path}", url.path().trim_end_matches('/')));
+
     url
 }
 
@@ -308,6 +319,7 @@ async fn connect(server_url: &Url) -> Result<WsStream, Error> {
         .await
         .map_err(|_| Error::RelayUnreachable("timed out".into()))?
         .map_err(|e| Error::RelayUnreachable(e.to_string()))?;
+
     Ok(ws)
 }
 
@@ -334,6 +346,7 @@ async fn recv(ws: &mut WsStream, wait: Duration) -> Result<Frame, Error> {
             }
         }
     };
+
     timeout(wait, next)
         .await
         .map_err(|_| Error::Timeout(Timeout::Relay))?
@@ -382,6 +395,11 @@ fn protocol(what: &str) -> Error {
     Error::Protocol(format!("relay: {what}"))
 }
 
+/// Connection info that does not fit the paired transport.
+pub(crate) fn other_transport() -> Error {
+    Error::Protocol("connection info for another transport".into())
+}
+
 async fn recv_signal(ws: &mut WsStream, wait: Duration) -> Result<Vec<u8>, Error> {
     match recv(ws, wait).await? {
         Frame::Signal(frame) => Ok(frame),
@@ -391,12 +409,13 @@ async fn recv_signal(ws: &mut WsStream, wait: Duration) -> Result<Vec<u8>, Error
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use fsend_proto::peer::checksum::{Algorithm, Digest};
     use fsend_proto::peer::{Node, frame};
-    use tokio::{net::TcpListener, sync::oneshot};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
 
-    use crate::transfer::test_support::{APP, server_url, start_server};
+    use super::*;
+    use crate::transfer::test_support::{APP, UNKNOWN_CODE, bytes, server_url, start_server};
 
     fn file(name: &str, checksum: Option<&[u8]>) -> Node {
         Node::File {
@@ -501,20 +520,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_large_offer_spans_many_frames() {
+        const FILES: usize = 50_000;
         let url = start_server().await;
         // Checksums do not compress.
-        let mut state = 0x9E37_79B9_7F4A_7C15u64;
-        let entries: Vec<_> = (0..50_000)
-            .map(|i| {
-                let mut digest = [0; 32];
-                for chunk in digest.chunks_mut(8) {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    chunk.copy_from_slice(&state.to_le_bytes());
-                }
-                file(&format!("file-{i}.bin"), Some(&digest))
-            })
+        let digest_len = Algorithm::Sha256.digest_len();
+        let digests = bytes(FILES * digest_len, 0);
+        let entries: Vec<_> = (digests.chunks(digest_len).enumerate())
+            .map(|(i, digest)| file(&format!("file-{i}.bin"), Some(digest)))
             .collect();
         let outgoing = offer_of(Some(Algorithm::Sha256), entries);
         assert!(
@@ -554,7 +566,7 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_code_is_reported() {
         let url = start_server().await;
-        let code = "ZZZZ000000".parse().unwrap();
+        let code = UNKNOWN_CODE.parse().unwrap();
         let err = pair_as_receiver(&url, APP, &code).await.err().unwrap();
         assert!(
             matches!(err, Error::Relay(fsend_proto::relay::Error::NotFound)),

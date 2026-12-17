@@ -4,9 +4,10 @@ import { fileURLToPath } from "node:url";
 
 // Relative to this file, not the cwd: the SSG pass runs Vite from elsewhere.
 const FILE = fileURLToPath(new URL("../.buildinfo.json", import.meta.url));
+const SHORT_SHA = 7;
 
 function commitSha() {
-    // Pages git builds and GitHub Actions hand us the SHA; a checkout deployed
+    // Pages git builds and GitHub Actions hand us the SHA. A checkout deployed
     // by deploy.sh has to ask git, and a tarball with no .git has neither.
     const fromEnv = process.env.CF_PAGES_COMMIT_SHA || process.env.GITHUB_SHA;
     if (fromEnv) return fromEnv;
@@ -29,12 +30,11 @@ function formatUtc(date) {
 export function generateBuildInfo() {
     const sha = commitSha();
     const now = new Date();
+
     return {
-        commit: sha ? sha.slice(0, 7) : null,
+        commit: sha ? sha.slice(0, SHORT_SHA) : null,
         commitFull: sha,
         builtAt: formatUtc(now),
-        // Epoch millis too: the "... ago" line has to be recomputed in the browser,
-        // so it needs the instant rather than the rendered string.
         builtAtMs: now.getTime(),
     };
 }

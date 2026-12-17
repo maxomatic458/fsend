@@ -6,11 +6,16 @@ mod turn;
 use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{http::HeaderName, routing::get};
+use fsend_proto::relay::SERVE_TIME;
 use tokio::net::TcpListener;
 
 use crate::stats::Stats;
 
 pub use crate::turn::{DAILY_PER_IP, DEFAULT_BUDGET_GB, GB, LIVE_PER_IP, TurnConfig};
+
+const HEALTH_PATH: &str = "/health";
+/// Random bytes in each token handed to clients.
+const TOKEN_BYTES: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -51,7 +56,7 @@ impl Default for Config {
             ip_header: None,
             database: None,
             stats_token_ttl: Duration::from_secs(48 * 60 * 60),
-            serve_ttl: Duration::from_secs(72 * 60 * 60),
+            serve_ttl: SERVE_TIME,
             attach_timeout: Duration::from_secs(10),
             turn: None,
         }
@@ -63,10 +68,13 @@ pub async fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
         Some(path) => Some(Arc::new(Stats::open(path, config.stats_token_ttl).await?)),
         None => None,
     };
-    let mut router = relay::router(config, stats.clone()).route("/health", get(|| async { "ok" }));
+
+    let mut router =
+        relay::router(config, stats.clone()).route(HEALTH_PATH, get(|| async { "ok" }));
     if let Some(stats) = stats {
         router = router.merge(stats::router(stats));
     }
+
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
@@ -74,8 +82,11 @@ pub async fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
     .await
 }
 
+/// A random token in hex.
+/// # PANICS: if the system random number generator is unavailable.
 fn random_token() -> String {
-    let mut bytes = [0; 16];
+    let mut bytes = [0; TOKEN_BYTES];
     getrandom::fill(&mut bytes).expect("the system random number generator is unavailable");
+
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

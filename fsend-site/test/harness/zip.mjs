@@ -14,14 +14,16 @@ function zip64Extra(bytes, from, to) {
         for (let j = i + 4; j + 8 <= i + 4 + at.getUint16(i + 2, true); j += 8) {
             values.push(Number(at.getBigUint64(j, true)));
         }
+
         return values;
     }
+
     return [];
 }
 
 /**
  * The files of a stored (uncompressed) zip of `size` bytes, read through
- * `read(offset, length)`, as `{ name, crc, size, start }`; folders are left
+ * `read(offset, length)`, as `{ name, crc, size, start }`, folders left
  * out. Checks that each local header matches the central directory. Zip64
  * is understood, so the zip may hold any number of files of any size.
  */
@@ -78,11 +80,12 @@ export async function zipEntries(read, size) {
             entries.push({ name, crc, size: fileSize, start });
         }
     }
+
     return entries;
 }
 
 /**
- * The files of a stored zip, as `{ "path/to/file": Uint8Array }`; folders are
+ * The files of a stored zip, as `{ "path/to/file": Uint8Array }`, folders
  * left out. Checks each file's CRC-32 and its headers.
  */
 export async function unzip(blob) {
@@ -94,5 +97,6 @@ export async function unzip(blob) {
         assert.equal(crc32(content), crc, `CRC-32 of ${name}`);
         files[name] = content;
     }
+
     return files;
 }

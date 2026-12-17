@@ -8,6 +8,7 @@ export function installDom(globals) {
         createObjectURL(blob) {
             const url = `blob:fsend-test/${++urlCounter}`;
             blobsByUrl.set(url, blob);
+
             return url;
         },
         revokeObjectURL(url) {
@@ -15,7 +16,7 @@ export function installDom(globals) {
         },
     };
 
-    // Keep the real URL class; just add the two static helpers.
+    // The real URL class, with the two static helpers added.
     globals.URL.createObjectURL = objectUrl.createObjectURL;
     globals.URL.revokeObjectURL = objectUrl.revokeObjectURL;
 
@@ -35,11 +36,12 @@ export function installDom(globals) {
                     });
                 },
             };
+
             return anchor;
         },
     };
 
-    // hasFileSystemAccess() looks on window; without the pickers the fallback runs.
+    // hasFileSystemAccess() looks on window, which has no pickers, so the fallback runs.
     globals.window = globals;
 
     globals.navigator.sendBeacon = (url, body) => {

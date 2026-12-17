@@ -10,12 +10,14 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// # PANICS: if a file's id is not in `entries`.
     pub fn new(entries: &[Entry], files: &[AcceptedFile]) -> Self {
         let files = files
             .iter()
             .map(|file| (file.id, entries[file.id as usize].size() - file.offset))
             .filter(|&(_, bytes)| bytes > 0)
             .collect();
+
         Self {
             files,
             current: 0,
@@ -23,7 +25,7 @@ impl Progress {
         }
     }
 
-    /// The bytes of each file among the next `n`; nothing past the end.
+    /// The bytes of each file among the next `n`, nothing past the end.
     pub fn advance(&mut self, mut n: u64) -> Vec<(u32, u64)> {
         let mut steps = Vec::new();
         while n > 0
@@ -38,6 +40,7 @@ impl Progress {
                 self.used = 0;
             }
         }
+
         steps
     }
 }

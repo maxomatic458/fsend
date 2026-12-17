@@ -13,7 +13,7 @@ pub mod resume;
 
 pub const FSEND_ALPN: &[u8] = b"fsend";
 
-/// What the sender sends. An unknown `type` or value fails to parse; unknown fields are ignored.
+/// What the sender sends. An unknown `type` or value fails to parse, unknown fields are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case", tag = "type")]
@@ -31,7 +31,7 @@ pub enum SenderMessage {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum ReceiverMessage {
-    /// Files the receiver has part of, in offer order; at most once, before `accept`.
+    /// Files the receiver has part of, in offer order. At most once, before `accept`.
     Check {
         files: Vec<CheckedFile>,
     },
@@ -113,7 +113,7 @@ pub enum Node {
     File {
         name: String,
         size: u64,
-        /// Under the offer's algorithm; on every file if it has one.
+        /// Under the offer's algorithm, on every file if it has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts", ts(optional))]
         checksum: Option<Digest>,
@@ -160,7 +160,7 @@ pub enum Entry {
     File {
         path: Vec<String>,
         size: u64,
-        /// Under the offer's algorithm; on every file if it has one.
+        /// Under the offer's algorithm, on every file if it has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts", ts(optional))]
         checksum: Option<Digest>,

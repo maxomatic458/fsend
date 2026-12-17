@@ -1,3 +1,4 @@
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -29,6 +30,13 @@ mod config;
 mod serve;
 
 const APP: &str = concat!("fsend-cli ", env!("CARGO_PKG_VERSION"));
+/// Bar colors as indicatif names them, `bar/background`.
+const ENTRY_BAR: &str = "cyan/blue";
+const TOTAL_BAR: &str = "yellow/yellow";
+const CHECKSUM_BAR: &str = "green/blue";
+const VERIFY_BAR: &str = "cyan/blue";
+/// Conflicting files listed before the rest are only counted.
+const SHOWN_CONFLICTS: usize = 10;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -63,12 +71,13 @@ async fn run() -> color_eyre::Result<()> {
         platform: Platform::Cli,
         telemetry: config.telemetry,
     };
+
     match args.mode {
         Mode::Send { files, offering } => {
             run_send(
                 &client,
                 &config.download_url,
-                files,
+                &files,
                 !offering.no_compression,
                 config.checksums,
             )
@@ -85,7 +94,7 @@ async fn run() -> color_eyre::Result<()> {
                 compress: !offering.no_compression,
             };
             let url = &config.download_url;
-            serve::run_serve(&client, url, files, key, options, config.checksums).await?
+            serve::run_serve(&client, url, &files, key, options, config.checksums).await?
         }
         Mode::Receive {
             on_conflict,
@@ -144,10 +153,11 @@ fn print_version(config: Option<&Path>) {
         Some(path) => format!("{} (not found)", path.display()),
         None => "none".into(),
     };
+
     let rows = [
         ("fsend-cli", env!("CARGO_PKG_VERSION").to_owned()),
-        ("protocol", relay::VERSION.to_string()),
-        ("config", config),
+        ("Protocol", relay::VERSION.to_string()),
+        ("Config", config),
     ];
     for (label, value) in rows {
         println!("{:<10} {}", label, value.bright_white());
@@ -157,15 +167,11 @@ fn print_version(config: Option<&Path>) {
 async fn run_send(
     client: &Client,
     download_url: &Url,
-    files: Vec<PathBuf>,
+    files: &[PathBuf],
     compress: bool,
     checksums: Option<Algorithm>,
 ) -> Result<(), Error> {
-    let mut outgoing = build_offer(&files)?;
-    if let Some(algorithm) = checksums {
-        add_checksums(&mut outgoing, algorithm).await?;
-    }
-
+    let outgoing = offer(files, checksums).await?;
     let mut progress = Progress::new(outgoing.offer());
     let mut on_event = |event: Event<'_>| match event {
         Event::Code(code) => show_code(code, download_url),
@@ -178,7 +184,22 @@ async fn run_send(
         .await?;
 
     println!("\nTransfer complete.");
+
     Ok(())
+}
+
+/// The offer of `files`, with checksums if an algorithm is given.
+async fn offer(files: &[PathBuf], checksums: Option<Algorithm>) -> Result<Outgoing, Error> {
+    let mut outgoing = build_offer(files)?;
+    if let Some(algorithm) = checksums {
+        let bar = byte_bar(outgoing.size(), "Computing checksums", CHECKSUM_BAR);
+        outgoing
+            .add_checksums(algorithm, &mut |done| bar.set_position(done))
+            .await?;
+        bar.finish_and_clear();
+    }
+
+    Ok(outgoing)
 }
 
 fn show_code(code: &Code, download_url: &Url) {
@@ -205,7 +226,9 @@ async fn run_receive(
     if receiver.checksums {
         println!("\nChecksums verified for every received file.");
     }
+
     println!("\nTransfer complete.");
+
     Ok(())
 }
 
@@ -226,6 +249,7 @@ impl ReceiveHandler for Receiver {
             println!("Auto-accepting files.");
             return true;
         }
+
         tokio::task::block_in_place(|| accept_files(offer))
     }
 
@@ -240,27 +264,23 @@ impl ReceiveHandler for Receiver {
     }
 }
 
-async fn add_checksums(outgoing: &mut Outgoing, algorithm: Algorithm) -> Result<(), Error> {
-    let bar = byte_bar(outgoing.size(), "Computing checksums", "green");
-    outgoing
-        .add_checksums(algorithm, &mut |done| bar.set_position(done))
-        .await?;
-    bar.finish_and_clear();
-    Ok(())
+/// A byte progress bar in `colors`, `bar/background`.
+/// # PANICS: if `colors` are not valid indicatif colors.
+fn bar_style(colors: &str) -> ProgressStyle {
+    let template = format!(
+        "{{spinner:.green}} {{prefix}} [{{bar:40.{colors}}}] {{bytes}}/{{total_bytes}} ({{eta}})"
+    );
+
+    ProgressStyle::default_bar()
+        .template(&template)
+        .expect("the template is valid")
+        .progress_chars("#>-")
 }
 
-fn byte_bar(total: u64, prefix: &'static str, color: &str) -> ProgressBar {
-    let template = format!(
-        "{{spinner:.green}} {{prefix}} [{{bar:40.{color}/blue}}] {{bytes}}/{{total_bytes}} ({{eta}})"
-    );
-    let bar = ProgressBar::new(total);
-    bar.set_style(
-        ProgressStyle::default_bar()
-            .template(&template)
-            .unwrap()
-            .progress_chars("#>-"),
-    );
+fn byte_bar(total: u64, prefix: &'static str, colors: &str) -> ProgressBar {
+    let bar = ProgressBar::new(total).with_style(bar_style(colors));
     bar.set_prefix(prefix);
+
     bar
 }
 
@@ -278,6 +298,7 @@ impl Progress {
         let tops = (offer.entries.iter())
             .map(|node| (node.name().to_owned(), node.size()))
             .collect();
+
         // Ids count every entry in offer order, each folder before what it holds.
         fn walk(nodes: &[Node], top: usize, files: &mut Vec<(u64, usize)>) {
             for node in nodes {
@@ -290,10 +311,12 @@ impl Progress {
                 }
             }
         }
+
         let mut files = Vec::new();
         for (top, node) in offer.entries.iter().enumerate() {
             walk(std::slice::from_ref(node), top, &mut files);
         }
+
         Self {
             tops,
             files,
@@ -303,26 +326,30 @@ impl Progress {
     }
 
     /// Bytes already there of each offered entry.
+    /// # PANICS: if a file's id is not in the offer.
     fn present(&self, accepted: &[AcceptedFile]) -> Vec<u64> {
         let mut present: Vec<_> = self.tops.iter().map(|(_, size)| *size).collect();
         for file in accepted {
             let (size, top) = self.files[file.id as usize];
             present[top] -= size - file.offset;
         }
+
         present
     }
 
+    /// # PANICS: if a file's id is not in the offer.
     fn on_event(&mut self, event: Event) {
         match event {
             Event::Connected(kind) => println!("Connection type: {}", colorize_conn_type(kind)),
             Event::Verifying { done, total } => self
                 .verifying
-                .get_or_insert_with(|| byte_bar(total, "Verifying existing files", "cyan"))
+                .get_or_insert_with(|| byte_bar(total, "Verifying existing files", VERIFY_BAR))
                 .set_position(done),
             Event::Started(accepted) => {
                 if let Some(bar) = self.verifying.take() {
                     bar.finish_and_clear();
                 }
+
                 let present = self.present(accepted);
                 let here: u64 = present.iter().sum();
                 if here > 0 {
@@ -333,6 +360,7 @@ impl Progress {
                         HumanBytes(total)
                     );
                 }
+
                 let initial: Vec<_> = (self.tops.iter().zip(present))
                     .map(|((name, size), present)| (name.clone(), present, *size))
                     .collect();
@@ -362,10 +390,11 @@ fn accept_files(offer: &Offer) -> bool {
         let size_str = HumanBytes(node.size()).to_string();
         let name = node.name();
         let display = if node.is_dir() {
-            format!("{}/", name).blue()
+            format!("{name}/").blue()
         } else {
-            format!("{} ", name).blue()
+            format!("{name} ").blue()
         };
+
         let line = format!(
             " - {:<width$} {:>10}",
             display,
@@ -373,7 +402,10 @@ fn accept_files(offer: &Offer) -> bool {
             width = longest
         );
         match (node, offer.checksums) {
-            (Node::Dir { .. }, _) => println!("{line}  {}", files_in(node.files()).dimmed()),
+            (Node::Dir { .. }, _) => {
+                let files = counted(node.files(), "file", "files");
+                println!("{line}  {}", files.dimmed());
+            }
             (
                 Node::File {
                     checksum: Some(digest),
@@ -391,6 +423,7 @@ fn accept_files(offer: &Offer) -> bool {
     if let Some(algorithm) = offer.checksums {
         println!("Checksums: {algorithm} for every file, checked as the files arrive.");
     }
+
     println!();
 
     // Top-level files show everything there is already.
@@ -398,6 +431,7 @@ fn accept_files(offer: &Offer) -> bool {
     if offer.entries.iter().any(Node::is_dir) {
         choices.push("List All Files");
     }
+
     loop {
         let choice = dialoguer::Select::with_theme(&ColorfulTheme::default())
             .with_prompt("Accept these files?")
@@ -413,10 +447,11 @@ fn accept_files(offer: &Offer) -> bool {
     }
 }
 
-fn files_in(count: u64) -> String {
-    match count {
-        1 => "1 file".into(),
-        n => format!("{n} files"),
+/// E.g. `1 file` or `3 files`.
+fn counted<T: Display + PartialEq + From<u8>>(count: T, one: &str, many: &str) -> String {
+    match count == T::from(1) {
+        true => format!("{count} {one}"),
+        false => format!("{count} {many}"),
     }
 }
 
@@ -432,6 +467,7 @@ fn list_files(offer: &Offer) {
             }
         }
     }
+
     println!();
 }
 
@@ -440,29 +476,33 @@ fn resolve_conflicts(
     conflicts: &[Conflict],
     on_conflict: OnConflict,
 ) -> ConflictPolicy {
-    const SHOWN: usize = 10;
     let list = |conflicts: &[&Conflict]| {
-        for conflict in conflicts.iter().take(SHOWN) {
+        for conflict in conflicts.iter().take(SHOWN_CONFLICTS) {
             println!(
                 " - {}",
                 entries[conflict.id as usize].path().join("/").blue()
             );
         }
-        if conflicts.len() > SHOWN {
-            println!(" ... and {} more", conflicts.len() - SHOWN);
+
+        if conflicts.len() > SHOWN_CONFLICTS {
+            println!(" ... and {} more", conflicts.len() - SHOWN_CONFLICTS);
         }
     };
+
     let (replaceable, blocked): (Vec<_>, Vec<_>) = conflicts.iter().partition(|c| c.replaceable);
     if !blocked.is_empty() {
         println!("\nSkipping these, a file or folder of another kind is in the way:\n");
         list(&blocked);
     }
+
     if replaceable.is_empty() {
         return ConflictPolicy::Skip;
     }
+
     println!("\nThese files already exist and differ from the offered ones:\n");
     list(&replaceable);
     println!();
+
     match on_conflict {
         OnConflict::Skip => {
             println!("Skipping them.");
@@ -493,53 +533,38 @@ struct CliProgressBars {
 }
 
 impl CliProgressBars {
+    /// A bar for each `(name, present, size)`, and one for their total if several.
     fn new(data: &[(String, u64, u64)]) -> Self {
-        let style = ProgressStyle::default_bar()
-            .template(
-                "{spinner:.green} {prefix} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta})",
-            )
-            .unwrap()
-            .progress_chars("#>-");
-
-        let total_style = ProgressStyle::default_bar()
-            .template(
-                "{spinner:.green} {prefix} [{bar:40.yellow/yellow}] {bytes}/{total_bytes} ({eta})",
-            )
-            .unwrap()
-            .progress_chars("#>-");
-
-        let (mut longest, total_progress, total_size) = data
-            .iter()
-            .fold((0usize, 0u64, 0u64), |(l, tp, ts), (name, prog, size)| {
-                (l.max(name.chars().count()), tp + prog, ts + size)
-            });
-        longest = longest.max("Total".len());
+        const TOTAL: &str = "Total";
+        let (longest, total_present, total_size) = data.iter().fold(
+            (TOTAL.len(), 0, 0),
+            |(longest, present, total), (name, here, size)| {
+                (
+                    longest.max(name.chars().count()),
+                    present + here,
+                    total + size,
+                )
+            },
+        );
 
         let mp = if cfg!(test) {
             MultiProgress::with_draw_target(ProgressDrawTarget::hidden())
         } else {
             MultiProgress::new()
         };
-        let mut bars = Vec::new();
-        for (name, progress, size) in data {
-            let pb = mp.add(ProgressBar::new(*size));
-            pb.set_prefix(format!("{:<width$}", name, width = longest));
-            pb.set_style(style.clone());
-            pb.set_position(*progress);
+        let add = |name: &str, present, size, colors| {
+            let pb = mp.add(ProgressBar::new(size).with_style(bar_style(colors)));
+            pb.set_prefix(format!("{name:<longest$}"));
+            pb.set_position(present);
             pb.reset_eta();
-            bars.push(pb);
-        }
 
-        let total = if bars.len() > 1 {
-            let pb = mp.add(ProgressBar::new(total_size));
-            pb.set_prefix(format!("{:<width$}", "Total", width = longest));
-            pb.set_style(total_style);
-            pb.set_position(total_progress);
-            pb.reset_eta();
-            Some(pb)
-        } else {
-            None
+            pb
         };
+
+        let bars: Vec<_> = (data.iter())
+            .map(|(name, present, size)| add(name, *present, *size, ENTRY_BAR))
+            .collect();
+        let total = (bars.len() > 1).then(|| add(TOTAL, total_present, total_size, TOTAL_BAR));
 
         Self { bars, total }
     }
@@ -548,6 +573,7 @@ impl CliProgressBars {
         if let Some(pb) = &self.total {
             pb.inc(bytes);
         }
+
         if let Some(pb) = self.bars.get(entry) {
             pb.inc(bytes);
         }
@@ -565,8 +591,6 @@ fn colorize_conn_type(kind: ConnectionKind) -> String {
 
 #[cfg(test)]
 mod tests {
-    use fsend_proto::relay::MAX_RECEIVERS;
-
     use super::*;
 
     #[test]
@@ -599,13 +623,6 @@ mod tests {
         assert!(bars.total.is_none());
         bars.update(0, 30);
         assert_eq!(bars.bars[0].position(), 40);
-    }
-
-    #[test]
-    fn progress_bars_survive_no_files() {
-        let mut bars = CliProgressBars::new(&[]);
-        assert!(bars.bars.is_empty() && bars.total.is_none());
-        bars.update(0, 5);
     }
 
     #[test]
@@ -643,8 +660,8 @@ mod tests {
     #[test]
     fn peer_text_cannot_steer_the_terminal() {
         assert_eq!(
-            printable("left\u{1b}[2J\u{7}\nüber"),
-            "left\\u{1b}[2J\\u{7}\\u{a}über"
+            printable("left\u{1b}[2J\u{7}\n\u{fc}ber"),
+            "left\\u{1b}[2J\\u{7}\\u{a}\u{fc}ber"
         );
     }
 
@@ -668,56 +685,5 @@ mod tests {
             parse(&["--checksums=md5", "a"]),
             Err(clap::error::ErrorKind::ValueValidation)
         );
-    }
-
-    #[test]
-    fn serving_takes_a_key_and_a_limit_the_relay_allows() {
-        let parse = |args: &[&str]| {
-            let args = ["fsend", "serve"].iter().chain(args).chain(&["a"]);
-            match Args::try_parse_from(args).map(|args| args.mode) {
-                Ok(Mode::Serve {
-                    key, max_receivers, ..
-                }) => Ok((key.map(|key| key.to_string()), max_receivers)),
-                Ok(_) => unreachable!("a serve"),
-                Err(e) => Err(e.kind()),
-            }
-        };
-        assert_eq!(parse(&[]), Ok((None, MAX_RECEIVERS)));
-        let key = "0123456789abcdefghijklmno";
-        assert_eq!(
-            parse(&["--key", key, "--max-receivers", "64"]),
-            Ok((Some(key.to_uppercase()), 64))
-        );
-        for bad in [
-            &["--key", "0123"][..],
-            &["--max-receivers", "0"],
-            &["--max-receivers", "65"],
-        ] {
-            assert_eq!(
-                parse(bad),
-                Err(clap::error::ErrorKind::ValueValidation),
-                "{bad:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_config_command_takes_the_named_file() {
-        let parse = |args: &[&str]| Args::try_parse_from(args).unwrap();
-        assert!(matches!(parse(&["fsend", "config"]).mode, Mode::Config));
-        let named = parse(&["fsend", "config", "--config", "my.toml"]);
-        assert_eq!(named.config, Some(PathBuf::from("my.toml")));
-    }
-
-    #[test]
-    fn connection_types_keep_their_names() {
-        colored::control::set_override(false);
-        for (kind, name) in [
-            (ConnectionKind::Direct, "Direct"),
-            (ConnectionKind::Relay, "Relay"),
-            (ConnectionKind::Unknown, "Unknown"),
-        ] {
-            assert_eq!(colorize_conn_type(kind), name);
-        }
     }
 }

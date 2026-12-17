@@ -2,7 +2,9 @@ import { createHash, randomBytes } from "node:crypto";
 
 const ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const TRANSPORTS = ["iroh", "webrtc"];
+const NAMEPLATE_LENGTH = 4;
 const SERVED_NAMEPLATE_LENGTH = 16;
+const CODE_SECS = 5 * 60;
 const SERVE_SECS = 72 * 60 * 60;
 let serveSecs = SERVE_SECS;
 const sessions = new Map(); // nameplate -> { sender, transports }
@@ -16,26 +18,28 @@ export function setIceServers(servers) {
 }
 
 /** The nameplate of a served code, as the relay derives it from the owner. */
-export function servedNameplate(owner) {
+function servedNameplate(owner) {
     const hash = createHash("sha256")
         .update("fsend nameplate")
         .update(Buffer.from(owner, "hex"))
         .digest();
     let n = BigInt(`0x${hash.subarray(0, 16).toString("hex")}`);
     let nameplate = "";
-    for (let i = 0; i < SERVED_NAMEPLATE_LENGTH; i++, n /= 36n) {
-        nameplate += ALPHABET[Number(n % 36n)];
+    const base = BigInt(ALPHABET.length);
+    for (let i = 0; i < SERVED_NAMEPLATE_LENGTH; i++, n /= base) {
+        nameplate += ALPHABET[Number(n % base)];
     }
+
     return nameplate;
 }
 
 function nextNameplate() {
-    // Four symbols of the code alphabet, like the real relay hands out.
     let n = ++counter;
     let nameplate = "";
-    for (let i = 0; i < 4; i++, n = Math.floor(n / 32)) {
+    for (let i = 0; i < NAMEPLATE_LENGTH; i++, n = Math.floor(n / ALPHABET.length)) {
         nameplate = ALPHABET[n % ALPHABET.length] + nameplate;
     }
+
     return nameplate;
 }
 
@@ -54,6 +58,7 @@ class FakeWebSocket {
         this._peer = null;
         this._nameplate = null;
         this._served = null;
+        this._transport = null;
         setTimeout(() => {
             if (this.readyState !== FakeWebSocket.CONNECTING) return;
             if (!url.endsWith("/relay")) return this.close();
@@ -90,6 +95,7 @@ class FakeWebSocket {
             const receiver = served.get(this._served)?.waiting.get(msg.id);
             served.get(this._served)?.waiting.delete(msg.id);
             receiver?._fail("sender_busy");
+
             return;
         }
         // Only the first message is a text frame.
@@ -103,6 +109,7 @@ class FakeWebSocket {
             if (!receiver) return this._fail("not_found");
             code.waiting.delete(msg.id);
             this._pair(receiver, receiver._transport, msg.nameplate);
+
             return;
         }
         if (!msg.transports?.every((t) => TRANSPORTS.includes(t))) {
@@ -113,7 +120,8 @@ class FakeWebSocket {
             const nameplate = nextNameplate();
             sessions.set(nameplate, { sender: this, transports: msg.transports });
             this._nameplate = nameplate;
-            this._json({ type: "created", nameplate, expires_in: 300 });
+            this._json({ type: "created", nameplate, expires_in: CODE_SECS });
+
             return;
         }
 
@@ -123,6 +131,7 @@ class FakeWebSocket {
             served.set(nameplate, { server: this, transports: msg.transports, waiting: new Map() });
             this._served = nameplate;
             this._json({ type: "serving", nameplate, expires_in: serveSecs });
+
             return;
         }
 
@@ -134,6 +143,7 @@ class FakeWebSocket {
             this._transport = transport;
             code.waiting.set(id, this);
             code.server._json({ type: "incoming", id });
+
             return;
         }
 
@@ -151,6 +161,7 @@ class FakeWebSocket {
                 return this._fail("no_common_transport");
             }
             session.sender._pair(this, transport, msg.nameplate);
+
             return;
         }
 
@@ -195,10 +206,15 @@ export function setServeSecs(secs) {
     serveSecs = secs;
 }
 
-/** Drops the connection serving `nameplate`, as a lost network would. */
-export function dropServer(nameplate) {
-    served.get(nameplate)?.server.close();
+const nameplateOf = (code) => code.slice(0, SERVED_NAMEPLATE_LENGTH);
+
+/** Drops the connection serving `code`, as a lost network would. */
+export function dropServer(code) {
+    served.get(nameplateOf(code))?.server.close();
 }
+
+/** Whether anyone serves `code`. */
+export const isServed = (code) => served.has(nameplateOf(code));
 
 export function resetRelay() {
     sessions.clear();

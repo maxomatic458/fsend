@@ -120,11 +120,7 @@ impl Served {
     }
 
     fn seat(self: &Arc<Self>) -> Option<Seat> {
-        if self.seats.fetch_add(1, Ordering::Relaxed) >= MAX_RECEIVERS {
-            self.seats.fetch_sub(1, Ordering::Relaxed);
-            return None;
-        }
-        Some(Seat(self.clone()))
+        try_increment(&self.seats, MAX_RECEIVERS).then(|| Seat(self.clone()))
     }
 }
 
@@ -178,11 +174,7 @@ impl Relay {
 
     /// Counts a session until it ends, or `None` when full.
     fn reserve(self: &Arc<Self>) -> Option<Active> {
-        if self.active.fetch_add(1, Ordering::Relaxed) >= self.config.max_sessions {
-            self.active.fetch_sub(1, Ordering::Relaxed);
-            return None;
-        }
-        Some(Active(self.clone()))
+        try_increment(&self.active, self.config.max_sessions).then(|| Active(self.clone()))
     }
 
     /// Opens a session under a fresh nameplate, or `None` when full.
@@ -196,9 +188,11 @@ impl Relay {
         let (join, joined) = oneshot::channel();
         let mut slots = self.slots();
         slots.retain(|_, slot| !matches!(slot, Slot::Expired { until } if *until <= now));
+
         let nameplate = std::iter::repeat_with(Nameplate::random)
             .take(NAMEPLATE_TRIES)
             .find(|nameplate| !slots.contains_key(nameplate))?;
+
         slots.insert(
             nameplate.clone(),
             Slot::Open {
@@ -211,27 +205,43 @@ impl Relay {
         Some((nameplate, joined, active))
     }
 
-    /// Drops a session nobody joined; false if it was joined meanwhile.
+    /// Drops a session nobody joined. False if it was joined meanwhile.
     fn close(&self, nameplate: &Nameplate, expired: bool) -> bool {
         let mut slots = self.slots();
         if !matches!(slots.get(nameplate), Some(Slot::Open { .. })) {
             return false;
         }
+
         if expired {
             let until = Instant::now() + self.config.session_ttl;
             slots.insert(nameplate.clone(), Slot::Expired { until });
         } else {
             slots.remove(nameplate);
         }
+
         true
     }
 
-    /// TURN servers for a pairing of `ips` over `transport`, if any.
-    async fn ice_servers(&self, transport: Transport, ips: &[IpAddr]) -> Vec<IceServer> {
-        match &self.turn {
-            Some(turn) if transport == Transport::Webrtc => turn.issue(ips).await,
+    /// Both sides of a pairing of `ips` over `transport`, with TURN servers if any.
+    async fn pair(&self, transport: Transport, ips: [IpAddr; 2]) -> (Peer, Peer) {
+        let ice_servers = match &self.turn {
+            Some(turn) if transport == Transport::Webrtc => turn.issue(&ips).await,
             _ => vec![],
-        }
+        };
+
+        let (theirs, ours) = Link::pair();
+        let deadline = Instant::now() + self.config.pair_timeout;
+        let peer = |link| Peer {
+            transport,
+            ice_servers: ice_servers.clone(),
+            link,
+            deadline,
+        };
+        (peer(theirs), peer(ours))
+    }
+
+    fn stats_token(&self) -> Option<String> {
+        self.stats.as_ref().and_then(|stats| stats.issue())
     }
 
     /// Takes the code over from any earlier server.
@@ -239,6 +249,7 @@ impl Relay {
         let earlier = self
             .slots()
             .insert(nameplate.clone(), Slot::Served(served.clone()));
+
         if let Some(Slot::Served(earlier)) = earlier {
             earlier.replaced.notify_one();
         }
@@ -251,6 +262,7 @@ impl Relay {
         {
             slots.remove(nameplate);
         }
+
         drop(slots);
         served.waiting().clear();
     }
@@ -264,6 +276,7 @@ async fn upgrade(
 ) -> Response {
     let ip = client_ip(relay.config.ip_header.as_ref(), &headers, addr);
     let connected = relay.limits.connect(ip);
+
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |ws| async move {
@@ -281,19 +294,24 @@ async fn connection(mut ws: Socket, relay: Arc<Relay>, connected: Connected) {
         Ok(Some(Frame::Binary(_))) => return ws.fail(Error::Protocol).await,
         Ok(None) | Err(_) => return,
     };
+
     if !has_supported_version(&text) {
         return ws.fail(Error::Version).await;
     }
+
     let Ok(message) = serde_json::from_str::<ClientMessage>(&text) else {
         return ws.fail(Error::Protocol).await;
     };
+
     // Invited by its server's connection, which spent the attempt.
     if let ClientMessage::Attach { nameplate, id, .. } = message {
         return attach(ws, relay, connected, nameplate, id).await;
     }
+
     if !relay.limits.attempt(&connected) {
         return ws.fail(Error::Busy).await;
     }
+
     let ip = connected.ip();
     match message {
         ClientMessage::Create { transports, .. } => create(ws, relay, transports, ip).await,
@@ -316,6 +334,7 @@ fn has_supported_version(text: &str) -> bool {
     struct Versioned {
         version: Option<serde_json::Value>,
     }
+
     serde_json::from_str::<Versioned>(text).is_ok_and(|v| v.version == Some(VERSION.into()))
 }
 
@@ -327,7 +346,7 @@ async fn create(mut ws: Socket, relay: Arc<Relay>, transports: Vec<Transport>, i
     let ttl = relay.config.session_ttl;
     let created = ServerMessage::Created {
         nameplate: nameplate.clone(),
-        expires_in: ttl.as_secs().try_into().unwrap_or(u32::MAX),
+        expires_in: secs(ttl),
     };
     if !ws.send_json(&created).await {
         relay.close(&nameplate, false);
@@ -345,7 +364,8 @@ async fn create(mut ws: Socket, relay: Arc<Relay>, transports: Vec<Transport>, i
                 if relay.close(&nameplate, true) {
                     return ws.fail(Error::Expired).await;
                 }
-                // Joined just now; the peer is on its way.
+
+                // Joined just now, the peer is on its way.
                 break joined.await;
             }
             _ = ping.tick() => {
@@ -359,10 +379,12 @@ async fn create(mut ws: Socket, relay: Arc<Relay>, transports: Vec<Transport>, i
                 if incoming.is_some() {
                     ws.fail(Error::Protocol).await;
                 }
+
                 return;
             }
         }
     };
+
     match outcome {
         Ok(Ok(peer)) => forward(ws, &relay.config, peer, None).await,
         Ok(Err(code)) => ws.fail(code).await,
@@ -386,6 +408,7 @@ async fn join(
             _ => slots.remove(&nameplate),
         }
     };
+
     let (offered, sender_ip, join) = match slot {
         Some(Slot::Served(served)) => {
             return join_served(ws, relay, served, transports, ip).await;
@@ -404,32 +427,19 @@ async fn join(
         None if nameplate.is_served() => return ws.fail(Error::NotServing).await,
         None => return ws.fail(Error::NotFound).await,
     };
+
     let Some(transport) = offered.into_iter().find(|t| transports.contains(t)) else {
         let _ = join.send(Err(Error::NoCommonTransport));
         return ws.fail(Error::NoCommonTransport).await;
     };
     info!(%nameplate, ?transport, "session joined");
 
-    let ice_servers = relay.ice_servers(transport, &[sender_ip, ip]).await;
-    let (theirs, ours) = Link::pair();
-    let deadline = Instant::now() + relay.config.pair_timeout;
-    let peer = Peer {
-        transport,
-        ice_servers: ice_servers.clone(),
-        link: theirs,
-        deadline,
-    };
-    if join.send(Ok(peer)).is_err() {
+    let (theirs, ours) = relay.pair(transport, [sender_ip, ip]).await;
+    if join.send(Ok(theirs)).is_err() {
         return ws.fail(Error::PeerLeft).await;
     }
-    let peer = Peer {
-        transport,
-        ice_servers,
-        link: ours,
-        deadline,
-    };
-    let stats_token = relay.stats.as_ref().and_then(|stats| stats.issue());
-    forward(ws, &relay.config, peer, stats_token).await;
+
+    forward(ws, &relay.config, ours, relay.stats_token()).await;
 }
 
 /// Serves the code of `owner` until the connection closes, the code expires or
@@ -452,15 +462,14 @@ async fn serve(mut ws: Socket, relay: Arc<Relay>, transports: Vec<Transport>, ow
     let ttl = relay.config.serve_ttl;
     let serving = ServerMessage::Serving {
         nameplate: nameplate.clone(),
-        expires_in: ttl.as_secs().try_into().unwrap_or(u32::MAX),
+        expires_in: secs(ttl),
     };
 
     let expiry = sleep_until(Instant::now() + ttl);
     tokio::pin!(expiry);
     let mut ping = pinger(relay.config.ping_interval);
-    let mut ended = None;
-    if ws.send_json(&serving).await {
-        ended = loop {
+    let ended = if ws.send_json(&serving).await {
+        loop {
             tokio::select! {
                 biased;
                 () = served.replaced.notified() => break Some(Error::Replaced),
@@ -489,12 +498,16 @@ async fn serve(mut ws: Socket, relay: Arc<Relay>, transports: Vec<Transport>, ow
                     None => break None,
                 },
             }
-        };
-    }
+        }
+    } else {
+        None
+    };
+
     // Joins that come now find the code gone.
     joins.close();
     relay.unserve(&nameplate, &served);
     info!(%nameplate, "stopped serving");
+
     if let Some(code) = ended {
         ws.fail(code).await;
     }
@@ -519,6 +532,7 @@ async fn join_served(
     let Some(_active) = relay.reserve() else {
         return ws.fail(Error::Busy).await;
     };
+
     // Whoever has it can pair with this receiver, so it must not be guessable.
     let id = random_token();
     let (attached, on_attach) = oneshot::channel();
@@ -534,6 +548,7 @@ async fn join_served(
         served.waiting().remove(&id);
         return ws.fail(Error::NotServing).await;
     }
+
     info!(?transport, "served code joined");
     let peer = match timeout(relay.config.attach_timeout, on_attach).await {
         Ok(Ok(Ok(peer))) => peer,
@@ -545,8 +560,8 @@ async fn join_served(
             return ws.fail(Error::PeerLeft).await;
         }
     };
-    let stats_token = relay.stats.as_ref().and_then(|stats| stats.issue());
-    forward(ws, &relay.config, peer, stats_token).await;
+
+    forward(ws, &relay.config, peer, relay.stats_token()).await;
 }
 
 /// The server's own connection for a receiver of its code.
@@ -570,32 +585,20 @@ async fn attach(
     else {
         return ws.fail(Error::NotFound).await;
     };
+
     let sender_ip = connected.ip();
     // From here the code's seats bound these connections, not the address.
     drop(connected);
-    let ice_servers = relay.ice_servers(transport, &[sender_ip, ip]).await;
-    let (theirs, ours) = Link::pair();
-    let deadline = Instant::now() + relay.config.pair_timeout;
-    let peer = Peer {
-        transport,
-        ice_servers: ice_servers.clone(),
-        link: theirs,
-        deadline,
-    };
-    if attached.send(Ok(peer)).is_err() {
+    let (theirs, ours) = relay.pair(transport, [sender_ip, ip]).await;
+    if attached.send(Ok(theirs)).is_err() {
         return ws.fail(Error::PeerLeft).await;
     }
-    let peer = Peer {
-        transport,
-        ice_servers,
-        link: ours,
-        deadline,
-    };
-    forward(ws, &relay.config, peer, None).await;
+
+    forward(ws, &relay.config, ours, None).await;
 }
 
-/// Relays signal frames both ways until a side leaves or the deadline passes;
-/// a slow peer holds back a fast one.
+/// Relays signal frames both ways until a side leaves or the deadline passes.
+/// A slow peer holds back a fast one.
 async fn forward(mut ws: Socket, config: &Config, peer: Peer, stats_token: Option<String>) {
     let Peer {
         transport,
@@ -611,6 +614,7 @@ async fn forward(mut ws: Socket, config: &Config, peer: Peer, stats_token: Optio
     if !ws.send_json(&paired).await {
         return;
     }
+
     let deadline = sleep_until(deadline);
     tokio::pin!(deadline);
     let mut ping = pinger(config.ping_interval);
@@ -622,6 +626,7 @@ async fn forward(mut ws: Socket, config: &Config, peer: Peer, stats_token: Optio
             ws.excuse();
             ping.reset();
         }
+
         tokio::select! {
             // Report `expired`, not `peer_left`, when both fire.
             biased;
@@ -632,7 +637,8 @@ async fn forward(mut ws: Socket, config: &Config, peer: Peer, stats_token: Optio
                 if !ws.ping().await {
                     return;
                 }
-                // A ping can wait behind frames; the client gets a full period to answer.
+
+                // A ping can wait behind frames, so the client gets a full period to answer.
                 ping.reset();
             }
             forwarded = link.from_peer.recv() => match forwarded {
@@ -640,7 +646,8 @@ async fn forward(mut ws: Socket, config: &Config, peer: Peer, stats_token: Optio
                     if !ws.send(Message::Binary(data)).await {
                         return;
                     }
-                    // Its pong queues behind the frames; that they go out shows it is there.
+
+                    // Its pong queues behind the frames, so their going out shows it is there.
                     ws.excuse();
                 }
                 None => {
@@ -656,11 +663,26 @@ async fn forward(mut ws: Socket, config: &Config, peer: Peer, stats_token: Optio
                     _ => return ws.fail(Error::Protocol).await,
                 };
                 signal_bytes += data.len();
-                // There is room; fails only once the peer is gone, which `from_peer` reports.
+                // There is room. Fails only once the peer is gone, which `from_peer` reports.
                 let _ = link.to_peer.try_send(data);
             }
         }
     }
+}
+
+/// Counts one more on `counter`, unless it is at `max`.
+fn try_increment(counter: &AtomicUsize, max: usize) -> bool {
+    if counter.fetch_add(1, Ordering::Relaxed) >= max {
+        counter.fetch_sub(1, Ordering::Relaxed);
+        return false;
+    }
+
+    true
+}
+
+/// `duration` in whole seconds for the wire.
+fn secs(duration: Duration) -> u32 {
+    duration.as_secs().try_into().unwrap_or(u32::MAX)
 }
 
 fn pinger(period: Duration) -> Interval {
@@ -689,6 +711,7 @@ impl Socket {
         if !std::mem::replace(&mut self.answered, false) {
             return false;
         }
+
         self.send(Message::Ping(Default::default())).await
     }
 
@@ -699,6 +722,7 @@ impl Socket {
         )
     }
 
+    /// # PANICS: if `message` does not serialize, which would be a bug.
     async fn send_json(&mut self, message: &ServerMessage) -> bool {
         let text = serde_json::to_string(message).expect("server messages serialize");
         self.send(Message::text(text)).await

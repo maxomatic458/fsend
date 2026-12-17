@@ -4,23 +4,23 @@ import assert from "node:assert/strict";
 import {
     installBrowserEnv,
     resetBrowserEnv,
-    MemoryDirectoryHandle,
     makeEntries,
     expectedSnapshot,
-    makeRecorder,
+    assertFiles,
     bytes,
     waitFor,
     sleep,
     workers,
     dropServer,
+    isServed,
     setServeSecs,
     inRoot,
+    receive,
+    mistyped,
 } from "./harness/index.mjs";
 
 const {
     runServe,
-    runReceive,
-    createFolderSink,
     createEncoders,
     ServeStatus,
     BlockDecoder,
@@ -36,7 +36,7 @@ const {
 const SPEC = { "a.bin": bytes(300_000, 1), dir: { "b.txt": bytes(1000, 2) } };
 const SPEC_BYTES = 301_000;
 
-beforeEach(() => installBrowserEnv({ latencyMs: 0 }));
+beforeEach(() => installBrowserEnv());
 afterEach(() => resetBrowserEnv());
 
 /** Serves `entries` until `stop` aborts, recording what happens. */
@@ -56,25 +56,13 @@ function serving(entries, options = {}) {
     const started = () =>
         waitFor(() => events.find((event) => event.type === "serving"), { label: "serving" });
     const error = () => events.find((event) => event.type === "error")?.message;
-    return { events, status, stop, done, started, error };
-}
 
-/** Receives `code` into a fresh folder. */
-async function receive(code, { onOffered } = {}) {
-    const dir = new MemoryDirectoryHandle();
-    const recv = makeRecorder({ onOffered });
-    await runReceive(code, createFolderSink(dir), "skip", recv.emit, new AbortController().signal);
-    return { dir, record: recv.record };
+    return { events, status, stop, done, started, error };
 }
 
 function assertReceived({ dir, record }) {
     assert.equal(record.error, null);
-    const expected = expectedSnapshot(SPEC);
-    const actual = dir.snapshot();
-    assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort());
-    for (const path of Object.keys(expected)) {
-        assert.deepEqual(Array.from(actual[path]), Array.from(expected[path]), path);
-    }
+    assertFiles(dir.snapshot(), expectedSnapshot(SPEC));
 }
 
 describe("serving", () => {
@@ -144,7 +132,7 @@ describe("serving", () => {
     test("a flood of wrong codes turns receivers away for a while", async () => {
         const serve = serving(makeEntries(SPEC));
         const { code } = await serve.started();
-        const guess = `${code.slice(0, -1)}${code.endsWith("0") ? "1" : "0"}`;
+        const guess = mistyped(code);
         let wrong = 0;
         let error;
         for (;;) {
@@ -185,7 +173,7 @@ describe("serving", () => {
     test("serving goes on after losing the relay", async () => {
         const serve = serving(makeEntries(SPEC));
         const { code } = await serve.started();
-        dropServer(code.slice(0, 16));
+        dropServer(code);
         await waitFor(() => serve.events.some((event) => event.type === "reconnected"), {
             label: "serving again",
         });
@@ -203,7 +191,7 @@ describe("serving", () => {
         let accept;
         const late = receive(code, { onOffered: (event) => (accept = event.accept) });
         await waitFor(() => accept, { label: "the offer" });
-        await sleep(1200);
+        await waitFor(() => !isServed(code), { label: "the time up" });
         accept();
         assertReceived(await late);
         await serve.done;
@@ -245,7 +233,6 @@ describe("serving", () => {
             send.start();
             await waitFor(() => send.state() === "serving", { label: "serving" });
             const code = send.shareCode();
-            assert.equal(code.length, 24);
             assert.equal(code, servedCode(send.servedKey()).code);
 
             assertReceived(await receive(code));
@@ -256,7 +243,7 @@ describe("serving", () => {
             send.stop();
             assert.equal(send.state(), "selecting");
             assert.equal(send.entries().length, 2, "the selection is kept");
-            await sleep(50);
+            await waitFor(() => !isServed(code), { label: "serving stopped" });
             assert.match((await receive(code)).record.error ?? "", /Nobody is serving/);
         });
     });
@@ -301,8 +288,7 @@ describe("encoders", () => {
         const encoders = createEncoders(1);
         await encoders.encode(bytes(100, 1));
         workers[0].crash();
-        await sleep(5);
-        await assert.rejects(encoders.encode(bytes(100, 2)));
+        await assert.rejects(encoders.encode(bytes(100, 2)), /worker failed/);
         const block = bytes(100, 3);
         const decoder = new BlockDecoder();
         decoder.push(await encoders.encode(block.slice()));

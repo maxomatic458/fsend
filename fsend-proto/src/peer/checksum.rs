@@ -4,8 +4,6 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::Digest as _;
 
-#[cfg(test)]
-use super::Node;
 use super::{Entry, Offer};
 
 /// Bytes of the longest digest any algorithm produces.
@@ -23,7 +21,7 @@ pub enum Algorithm {
 impl Algorithm {
     pub fn digest_len(self) -> usize {
         match self {
-            Self::Sha256 => 32,
+            Self::Sha256 => <sha2::Sha256 as sha2::Digest>::output_size(),
         }
     }
 
@@ -50,6 +48,11 @@ pub struct Digest(Box<[u8]>);
 impl Digest {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// Exactly `N` bytes as lowercase hex.
+    pub fn parse_exact<const N: usize>(hex: &str) -> Option<[u8; N]> {
+        hex.parse::<Self>().ok()?.as_bytes().try_into().ok()
     }
 }
 
@@ -82,6 +85,7 @@ impl FromStr for Digest {
         if pairs.is_empty() || pairs.len() > MAX_DIGEST_BYTES || !odd.is_empty() {
             return Err(ParseDigestError);
         }
+
         pairs
             .iter()
             .map(|&[high, low]| Some(digit(high)? << 4 | digit(low)?))
@@ -127,21 +131,24 @@ impl Hasher {
     }
 }
 
-/// `<digest>  <path>` lines as `sha256sum` prints them; `None` without checksums.
+/// `<digest>  <path>` lines as `sha256sum` prints them, `None` without checksums.
 pub fn listing(offer: &Offer) -> Option<String> {
     offer.checksums?;
     let mut out = String::new();
+
     for entry in &offer.flatten() {
         if let Entry::File { path, .. } = entry {
             out += &format!("{}  {}\n", entry.checksum()?, path.join("/"));
         }
     }
+
     Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peer::Node;
 
     const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";

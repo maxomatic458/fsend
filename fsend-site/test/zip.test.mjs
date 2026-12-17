@@ -16,10 +16,14 @@ test("folders, empty files and any names", async () => {
         file("d/a.txt", "hello"),
         file("d/empty", ""),
         { name: "d/sub" },
-        file("d/sub/über ✓.txt", "unicode"),
+        file("d/sub/\u00FCber \u2713.txt", "unicode"),
     ]);
     const files = await unzip(zip);
-    assert.deepEqual(Object.keys(files).sort(), ["d/a.txt", "d/empty", "d/sub/über ✓.txt"]);
+    assert.deepEqual(Object.keys(files).sort(), [
+        "d/a.txt",
+        "d/empty",
+        "d/sub/\u00FCber \u2713.txt",
+    ]);
     assert.equal(new TextDecoder().decode(files["d/a.txt"]), "hello");
     assert.equal(files["d/empty"].length, 0);
 });

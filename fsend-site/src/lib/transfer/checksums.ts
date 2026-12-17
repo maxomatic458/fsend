@@ -1,4 +1,4 @@
-import { entrySize, type Source } from "../files/tree";
+import { entrySize, joinPath, readSlice, type Source } from "../files/tree";
 import type { AcceptedFile, Algorithm, Entry, Node, Offer } from "../proto";
 import { createCodec, type BlockCodec } from "./codec";
 import { TransferFailure } from "./peer";
@@ -8,7 +8,7 @@ const HASHERS = 4;
 /** Bytes read and hashed at a time. */
 const CHUNK_BYTES = 4 * 1024 * 1024;
 
-/** Feeds `codec` the first `len` bytes of `source` as file `id`; `onBytes` counts them. */
+/** Feeds `codec` the first `len` bytes of `source` as file `id`, counting them with `onBytes`. */
 async function feed(
     codec: BlockCodec,
     id: number,
@@ -21,10 +21,8 @@ async function feed(
     for (let at = 0; at < len; at += CHUNK_BYTES) {
         abort?.throwIfAborted();
         const end = Math.min(at + CHUNK_BYTES, len);
-        const bytes = new Uint8Array(await source.slice(at, end).arrayBuffer());
-        if (bytes.length !== end - at) throw new Error("A file is shorter than expected");
         // hash() hands the bytes to the worker, which empties them here.
-        await codec.hash(id, algorithm, bytes);
+        await codec.hash(id, algorithm, await readSlice(source, at, end));
         onBytes(end - at);
     }
 }
@@ -43,6 +41,7 @@ export async function addChecksums(
     let done = 0;
     let next = 0;
     onProgress(done, total);
+
     const codecs = await Promise.all(
         Array.from({ length: Math.min(HASHERS, files.length) }, createCodec),
     );
@@ -72,13 +71,10 @@ export async function addChecksums(
     offer.entries.forEach(set);
 }
 
-/** Fails silently to the peer, as if the connection dropped; `advice` says what the user can do. */
-export const checksumMismatch = (path: string[], advice?: string): TransferFailure =>
-    new TransferFailure(
-        [`${path.join("/")} does not match its checksum.`, advice].filter(Boolean).join(" "),
-    );
-
-/** Throws unless what file `id` was fed matches its checksum. */
+/**
+ * Throws unless what file `id` was fed matches its checksum. The failure has no report, so the
+ * peer sees the connection drop. `advice` says what the user can do.
+ */
 export async function expectChecksum(
     codec: BlockCodec,
     algorithm: Algorithm,
@@ -88,7 +84,8 @@ export async function expectChecksum(
 ): Promise<void> {
     const digest = await codec.digest(id, algorithm);
     if (entry.kind !== "file" || digest !== entry.checksum) {
-        throw checksumMismatch(entry.path, advice);
+        const mismatch = `${joinPath(entry.path)} does not match its checksum.`;
+        throw new TransferFailure([mismatch, advice].filter(Boolean).join(" "));
     }
 }
 
@@ -112,9 +109,11 @@ export async function verifyPresent(
     ];
     const total = jobs.reduce((n, { len }) => n + len, 0);
     let done = 0;
+
     for (const { id, len } of jobs) {
         const source = await read(entries[id].path);
         await feed(codec, id, algorithm, source, len, (n) => onProgress((done += n), total));
     }
+
     for (const id of complete) await expectChecksum(codec, algorithm, entries[id], id, advice);
 }

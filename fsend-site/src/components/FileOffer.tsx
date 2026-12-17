@@ -4,12 +4,13 @@ import { nodeFiles, offerSize } from "../lib/files/tree";
 import type { Offer } from "../lib/proto";
 import { Button } from "./Button";
 import { FileTree } from "./FileTree";
+import { Totals } from "./Stats";
 
 interface FileOfferProps {
     offer: Offer;
-    /// The transfer is held in memory.
+    /** The transfer is held in memory. */
     inMemory?: boolean;
-    /// Once accepted, what is under way; both buttons are disabled meanwhile.
+    /** Once accepted, what is under way. Both buttons are disabled meanwhile. */
     busy?: string;
     onAccept: () => void;
     onReject: () => void;
@@ -23,8 +24,10 @@ export function FileOffer(props: FileOfferProps) {
 
     const summary = () => {
         const n = tops().length;
+
         if (dirs() === n && n > 0) return plural(n, "folder", "folders");
         if (dirs() > 0) return plural(n, "item", "items");
+
         return plural(n, "file", "files");
     };
 
@@ -37,13 +40,15 @@ export function FileOffer(props: FileOfferProps) {
 
             <div>
                 <FileTree offer={props.offer} label="Offered files" />
-                <div class="flex items-center justify-between py-3 px-1 font-mono text-xs text-ink-faint">
-                    <span>
-                        {summary()}
-                        {files() !== tops().length && ` - ${plural(files(), "file", "files")}`}
-                    </span>
-                    <span>total {formatBytes(totalBytes())}</span>
-                </div>
+                <Totals
+                    count={
+                        <>
+                            {summary()}
+                            {files() !== tops().length && ` - ${plural(files(), "file", "files")}`}
+                        </>
+                    }
+                    bytes={totalBytes()}
+                />
             </div>
 
             <Show when={props.inMemory}>

@@ -33,7 +33,7 @@ const MAX_TOKENS: usize = 1_000_000;
 /// to a connection.
 pub(crate) struct Stats {
     db: SqlitePool,
-    /// Tokens not used yet, and when they expire; a restart forgets them.
+    /// Tokens not used yet, and when they expire. A restart forgets them.
     tokens: Mutex<HashMap<String, Instant>>,
     token_ttl: Duration,
 }
@@ -61,6 +61,7 @@ impl Stats {
             .await
             .map_err(io::Error::other)?;
         sqlx::migrate!().run(&db).await.map_err(io::Error::other)?;
+
         Ok(Self {
             db,
             tokens: Mutex::default(),
@@ -82,17 +83,19 @@ impl Stats {
                 return None;
             }
         }
+
         let token = random_token();
         tokens.insert(token.clone(), now + self.token_ttl);
         Some(token)
     }
 
-    /// Counts `report` and uses up its token; false if the token is not valid.
+    /// Counts `report` and uses up its token. False if the token is not valid.
     async fn count(&self, report: &Report) -> sqlx::Result<bool> {
         let expires = self.tokens().remove(&report.token);
         if !expires.is_some_and(|expires| expires > Instant::now()) {
             return Ok(false);
         }
+
         sqlx::query("INSERT INTO transfers VALUES (strftime('%Y-%m-%d %H:00', 'now'), ?, ?, ?, ?)")
             .bind(name(report.platform))
             .bind(name(report.transport))
@@ -100,6 +103,7 @@ impl Stats {
             .bind(i64::try_from(report.bytes).unwrap_or(i64::MAX))
             .execute(&self.db)
             .await?;
+
         Ok(true)
     }
 
@@ -145,6 +149,7 @@ async fn report(State(stats): State<Arc<Stats>>, body: Bytes) -> StatusCode {
     let Ok(report) = serde_json::from_slice::<Report>(&body) else {
         return StatusCode::BAD_REQUEST;
     };
+
     match stats.count(&report).await {
         Ok(true) => StatusCode::NO_CONTENT,
         Ok(false) => StatusCode::FORBIDDEN,
@@ -156,6 +161,7 @@ async fn report(State(stats): State<Arc<Stats>>, body: Bytes) -> StatusCode {
 }
 
 /// The wire name of a unit variant, as the database stores it.
+/// # PANICS: if `variant` does not serialize to a string.
 fn name(variant: impl Serialize) -> String {
     match serde_json::to_value(variant) {
         Ok(serde_json::Value::String(name)) => name,

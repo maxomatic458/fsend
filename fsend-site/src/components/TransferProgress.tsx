@@ -2,15 +2,18 @@ import { For, Show, type JSX } from "solid-js";
 import { formatBytes, formatSpeed, formatTime } from "../lib/format";
 import { summarize } from "../lib/stats";
 import type { ProgressStore } from "../primitives/createProgressTracker";
+import { percentOf } from "../primitives/createTransferRun";
 import type { ConnectionKind } from "../lib/transfer/events";
 import { EntryName } from "./EntryName";
+import { Panel } from "./Panel";
+import { Facts, Headline } from "./Stats";
 
 interface TransferProgressProps {
     progress: ProgressStore;
-    /// "received" or "sent", for the byte counter beneath the bar
+    /** "received" or "sent", for the byte counter beneath the bar. */
     verb: string;
     connection?: ConnectionKind;
-    /// Sits opposite the actions, as a fact about the transfer
+    /** Sits opposite the actions, as a fact about the transfer. */
     hint?: string;
     actions?: JSX.Element;
 }
@@ -23,52 +26,40 @@ export function TransferProgress(props: TransferProgressProps) {
         props.connection && props.connection !== "unknown" ? ` - ${props.connection}` : "";
 
     const pct = () =>
-        props.progress.totalSizeBytes === 0
-            ? 0
-            : Math.min(
-                  100,
-                  (props.progress.totalTransferredBytes / props.progress.totalSizeBytes) * 100,
-              );
+        percentOf(props.progress.totalTransferredBytes, props.progress.totalSizeBytes, 0);
 
     return (
-        <div class="w-full max-w-[620px] mx-auto flex flex-col gap-4 pt-5">
-            <div class="flex items-baseline justify-between gap-4">
-                <div class="text-[34px] font-bold tracking-[-0.02em] leading-none">
-                    {Math.round(pct())}
-                    <span class="text-[19px] text-ink-dim">%</span>
-                </div>
-                <div class="text-sm text-ink-dim text-right leading-normal">
-                    <Show
-                        when={finished()}
-                        fallback={
-                            <>
-                                <Show when={props.progress.speedBytesPerSec > 0}>
-                                    <div>
-                                        {formatSpeed(props.progress.speedBytesPerSec)}
-                                        {via()}
-                                    </div>
-                                </Show>
-                                <Show
-                                    when={
-                                        props.progress.etaSecs > 0 &&
-                                        props.progress.etaSecs < Infinity
-                                    }
-                                >
-                                    <div>{formatTime(props.progress.etaSecs)} remaining</div>
-                                </Show>
-                            </>
-                        }
-                    >
-                        <Show when={summary().averageBytesPerSec > 0}>
-                            <div>
-                                {formatSpeed(summary().averageBytesPerSec)} average
-                                {via()}
-                            </div>
-                        </Show>
-                        <div>{formatTime(summary().elapsedSecs)} total</div>
+        <Panel>
+            <Headline value={Math.round(pct())} unit="%">
+                <Show
+                    when={finished()}
+                    fallback={
+                        <>
+                            <Show when={props.progress.speedBytesPerSec > 0}>
+                                <div>
+                                    {formatSpeed(props.progress.speedBytesPerSec)}
+                                    {via()}
+                                </div>
+                            </Show>
+                            <Show
+                                when={
+                                    props.progress.etaSecs > 0 && props.progress.etaSecs < Infinity
+                                }
+                            >
+                                <div>{formatTime(props.progress.etaSecs)} remaining</div>
+                            </Show>
+                        </>
+                    }
+                >
+                    <Show when={summary().averageBytesPerSec > 0}>
+                        <div>
+                            {formatSpeed(summary().averageBytesPerSec)} average
+                            {via()}
+                        </div>
                     </Show>
-                </div>
-            </div>
+                    <div>{formatTime(summary().elapsedSecs)} total</div>
+                </Show>
+            </Headline>
 
             <div
                 role="progressbar"
@@ -84,20 +75,16 @@ export function TransferProgress(props: TransferProgressProps) {
                 />
             </div>
 
-            <div class="flex justify-between font-mono text-xs text-ink-faint">
-                <span>
-                    {formatBytes(props.progress.totalTransferredBytes)} {props.verb}
-                </span>
-                <span>{formatBytes(props.progress.totalSizeBytes)} total</span>
-            </div>
+            <Facts
+                left={`${formatBytes(props.progress.totalTransferredBytes)} ${props.verb}`}
+                right={`${formatBytes(props.progress.totalSizeBytes)} total`}
+            />
 
             <div class="flex flex-col gap-2.5 border-t border-line pt-4 mt-1.5 max-h-64 overflow-y-auto">
                 <For each={props.progress.entries}>
                     {(entry) => {
-                        const entryPct = () =>
-                            entry.sizeBytes === 0
-                                ? 100
-                                : Math.min(100, (entry.transferredBytes / entry.sizeBytes) * 100);
+                        const entryPct = () => percentOf(entry.transferredBytes, entry.sizeBytes);
+
                         return (
                             <div class="flex flex-col gap-2">
                                 <div class="flex items-center justify-between gap-4">
@@ -133,6 +120,6 @@ export function TransferProgress(props: TransferProgressProps) {
                     <div class="flex gap-2.5 shrink-0">{props.actions}</div>
                 </div>
             </Show>
-        </div>
+        </Panel>
     );
 }

@@ -52,9 +52,11 @@ impl ServeStatus {
         while (self.samples.front()).is_some_and(|&(at, _)| now.duration_since(at) > RATE_WINDOW) {
             self.samples.pop_front();
         }
+
         self.samples.push_back((now, self.sent));
         let (at, sent) = self.samples[0];
         let secs = now.duration_since(at).as_secs_f64();
+
         match secs > 0.0 {
             true => ((self.sent - sent) as f64 / secs) as u64,
             false => 0,
@@ -69,6 +71,7 @@ impl ServeStatus {
 
 #[cfg(test)]
 mod tests {
+    use fsend_proto::code::ServeKey;
     use fsend_proto::pairing::PairingError;
 
     use super::*;
@@ -81,9 +84,11 @@ mod tests {
     #[test]
     fn counts_receivers_by_how_they_ended() {
         let mut status = ServeStatus::default();
+
         for receiver in 1..=6 {
             status.record(ServeEvent::Joined(receiver));
         }
+
         status.record(ServeEvent::Declined(Decline::Full));
         assert_eq!(status.receiving, 6);
 
@@ -94,12 +99,14 @@ mod tests {
             // A side chose to stop.
             Err(Error::PeerDeclined(None)),
             Err(Error::PeerCancelled(None)),
+            Err(Error::Cancelled),
         ];
         for (receiver, result) in (1..).zip(&ended) {
             status.record(ServeEvent::Finished(receiver, result));
         }
+
         let counts = |s: &ServeStatus| (s.receiving, s.done, s.failed, s.turned_away);
-        assert_eq!(counts(&status), (1, 2, 1, 1));
+        assert_eq!(counts(&status), (0, 2, 1, 1));
     }
 
     #[test]
@@ -123,14 +130,15 @@ mod tests {
     fn time_left_counts_from_when_serving_began() {
         let mut status = ServeStatus::default();
         assert_eq!(status.left(Instant::now()), None);
-        let expires_in = Duration::from_secs(72 * 60 * 60);
-        let code = "MCOWEOEAC3JZ7V10D38IM7UX".parse().unwrap();
+        let expires_in = Duration::from_secs(60 * 60);
         status.record(ServeEvent::Serving {
-            code: &code,
+            code: &ServeKey::random().code(),
             expires_in,
         });
+
         let left = status.left(Instant::now()).unwrap();
         assert!(left <= expires_in && left > expires_in - Duration::from_secs(1));
+
         let later = Instant::now() + expires_in * 2;
         assert_eq!(status.left(later), Some(Duration::ZERO));
     }

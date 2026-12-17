@@ -17,8 +17,11 @@ import { SITE_URL } from "../lib/links";
 import { createCopy } from "../primitives/createCopy";
 import { Ext } from "../components/Ext";
 
+/** The tab for prebuilt binaries, after an OS's install methods. */
+const BINARIES = "Binaries";
+
 function Terminal(props: { shell?: string; code: string }) {
-    const { copied, copy } = createCopy(1600);
+    const { copied, copy } = createCopy();
 
     return (
         <div class="bg-surface-2 border border-line rounded-[9px]">
@@ -130,10 +133,10 @@ function Binaries(props: { downloads: Os["downloads"] }) {
 
 export function DownloadPage() {
     const [osId, setOsId] = createSignal<Os["id"]>("linux");
-    // A method's label, or "Binaries".
+    /** A method's label, or {@link BINARIES}. */
     const [choice, setChoice] = createSignal(OSES[0].methods[0].label);
     const os = () => OSES.find((o) => o.id === osId())!;
-    const choices = () => [...os().methods.map((m) => m.label), "Binaries"];
+    const choices = () => [...os().methods.map((m) => m.label), BINARIES];
     const method = () => os().methods.find((m) => m.label === choice());
 
     const selectOs = (id: Os["id"]) => {
@@ -167,9 +170,9 @@ export function DownloadPage() {
                 </h1>
                 <div class="flex items-center gap-2 font-mono text-[12.5px] text-ink-faint">
                     <span>v{CLI_VERSION}</span>
-                    <span>·</span>
+                    <span>&middot;</span>
                     <Ext href={RELEASE_NOTES_URL}>Release Notes</Ext>
-                    <span>·</span>
+                    <span>&middot;</span>
                     <Ext href={RELEASES_URL}>All Releases</Ext>
                 </div>
 

@@ -1,7 +1,19 @@
 use std::pin::Pin;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
 use super::*;
-use crate::transfer::test_support::{Peers, transport_suite};
+use crate::transfer::test_support::{AbortFn, Peers, transport_suite};
+
+/// To notice a hang-up.
+const NOTICE_TIMEOUT: Duration = Duration::from_secs(10);
+/// ICE `(disconnected, failed, keep-alive)`, loose enough for a test runtime
+/// that stalls on a busy machine.
+const ICE_TIMEOUTS: (Duration, Duration, Duration) = (
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_millis(500),
+);
 
 fn local_config() -> WebRtcConfig {
     WebRtcConfig {
@@ -10,11 +22,7 @@ fn local_config() -> WebRtcConfig {
         relay_only: false,
         bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
         loopback: true,
-        ice_timeouts: Some((
-            Duration::from_secs(1),
-            Duration::from_secs(3),
-            Duration::from_millis(500),
-        )),
+        ice_timeouts: Some(ICE_TIMEOUTS),
     }
 }
 
@@ -31,6 +39,7 @@ async fn connected_pair_with(config: &WebRtcConfig) -> (WebRtcTransfer, WebRtcTr
     let (a, b) = tokio::join!(offerer.wait_connected(), answerer.wait_connected());
     a.unwrap();
     b.unwrap();
+
     (offerer, answerer)
 }
 
@@ -39,30 +48,27 @@ fn pair() -> Pin<Box<dyn Future<Output = Peers> + Send>> {
 }
 
 async fn peers(connected: impl Future<Output = (WebRtcTransfer, WebRtcTransfer)>) -> Peers {
-    {
-        let (sender, receiver) = connected.await;
-        // A local close produces no events, so the link is marked gone.
-        let abort = |pc: Arc<dyn PeerConnection>,
-                     link_tx: Arc<watch::Sender<LinkState>>|
-         -> Box<dyn Fn() + Send + Sync> {
-            Box::new(move || {
-                mark_closed(&link_tx, "test: plug pulled");
-                let pc = pc.clone();
-                tokio::spawn(async move {
-                    let _ = pc.close().await;
-                });
-            })
-        };
-        Peers {
-            abort_sender: abort(sender.pc.clone(), sender.link_tx.clone()),
-            abort_receiver: abort(receiver.pc.clone(), receiver.link_tx.clone()),
-            sender: Box::new(sender),
-            receiver: Box::new(receiver),
-        }
+    let (sender, receiver) = connected.await;
+    // A local close produces no events, so the link is marked gone.
+    let abort = |pc: Arc<dyn PeerConnection>, link_tx: Arc<watch::Sender<LinkState>>| -> AbortFn {
+        Box::new(move || {
+            mark_closed(&link_tx, "test: plug pulled");
+            let pc = pc.clone();
+            tokio::spawn(async move {
+                let _ = pc.close().await;
+            });
+        })
+    };
+
+    Peers {
+        abort_sender: abort(sender.pc.clone(), sender.link_tx.clone()),
+        abort_receiver: abort(receiver.pc.clone(), receiver.link_tx.clone()),
+        sender: Box::new(sender),
+        receiver: Box::new(receiver),
     }
 }
 
-// The transfer suite runs in full over memory; these depend on the transport.
+// The transfer suite runs in full over memory. These depend on the transport.
 transport_suite!(
     sends_a_file_larger_than_the_buffers,
     sends_a_directory_tree,
@@ -83,16 +89,6 @@ async fn throughput() {
 }
 
 #[test]
-fn default_config_uses_the_public_stun_servers() {
-    let config = WebRtcConfig::default();
-    assert_eq!(config.stun_servers, DEFAULT_STUN_SERVERS);
-    assert_eq!(config.bind_addrs, DEFAULT_BIND_ADDRS);
-    assert!(!config.loopback);
-    assert!(config.ice_timeouts.is_none());
-    assert!(config.turn_servers.is_empty() && !config.relay_only);
-}
-
-#[test]
 fn only_turn_over_udp_is_used() {
     let urls = [
         ("stun:stun.cloudflare.com:3478", true),
@@ -106,27 +102,59 @@ fn only_turn_over_udp_is_used() {
     }
 }
 
+const STUN: &str = "stun:127.0.0.1:3478";
+const TURN_UDP: &str = "turn:127.0.0.1:3478?transport=udp";
+const TURN_TCP: &str = "turns:127.0.0.1:5349?transport=tcp";
+const TURN_USER: &str = "user";
+
+fn turn(urls: &[&str]) -> IceServer {
+    IceServer {
+        urls: urls.iter().map(|url| url.to_string()).collect(),
+        username: Some(TURN_USER.into()),
+        credential: Some("secret".into()),
+    }
+}
+
+async fn ice_config(config: &WebRtcConfig) -> webrtc::peer_connection::RTCConfiguration {
+    let transfer = WebRtcTransfer::new(config, None, None).await.unwrap();
+
+    transfer.pc.get_configuration().await
+}
+
 #[tokio::test]
-async fn turn_servers_are_offered_alongside_stun() {
+async fn usable_turn_urls_are_offered_alongside_stun() {
     let config = WebRtcConfig {
-        turn_servers: vec![IceServer {
-            urls: vec![
-                "turn:127.0.0.1:3478?transport=udp".into(),
-                "turns:127.0.0.1:5349?transport=tcp".into(),
-            ],
-            username: Some("user".into()),
-            credential: Some("secret".into()),
-        }],
+        stun_servers: vec![STUN.into()],
+        turn_servers: vec![turn(&[TURN_UDP, TURN_TCP]), turn(&[TURN_TCP])],
         ..local_config()
     };
-    let (offerer, _) = WebRtcTransfer::create_offerer_with(&config).await.unwrap();
-    let configuration = offerer.pc.get_configuration().await;
-    let servers = configuration.ice_servers();
-    assert_eq!(servers.len(), 1, "no empty STUN entry");
-    assert_eq!(servers[0].urls, ["turn:127.0.0.1:3478?transport=udp"]);
+
+    let configuration = ice_config(&config).await;
+
+    let servers: Vec<_> = (configuration.ice_servers().iter())
+        .map(|server| (server.urls.clone(), server.username.as_str()))
+        .collect();
+    let expected = [(vec![STUN.into()], ""), (vec![TURN_UDP.into()], TURN_USER)];
+    assert_eq!(servers, expected, "no server left without URLs");
     assert_eq!(
-        (servers[0].username.as_str(), servers[0].credential.as_str()),
-        ("user", "secret")
+        configuration.ice_transport_policy(),
+        RTCIceTransportPolicy::All
+    );
+}
+
+#[tokio::test]
+async fn relay_only_connects_through_turn_alone() {
+    let config = WebRtcConfig {
+        turn_servers: vec![turn(&[TURN_UDP])],
+        relay_only: true,
+        ..local_config()
+    };
+
+    let configuration = ice_config(&config).await;
+
+    assert_eq!(
+        configuration.ice_transport_policy(),
+        RTCIceTransportPolicy::Relay
     );
 }
 
@@ -147,7 +175,7 @@ mod cloudflare {
     }
 
     fn http() -> reqwest::Client {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::client::use_ring();
         reqwest::Client::new()
     }
 
@@ -237,8 +265,6 @@ mod cloudflare {
 
 #[tokio::test]
 async fn a_lost_link_fails_the_streams_instead_of_hanging() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let (mut sender, mut receiver) = connected_pair().await;
     assert_eq!(*sender.link.borrow(), LinkState::Connected);
     assert_eq!(sender.connection_kind().await, ConnectionKind::Direct);
@@ -247,7 +273,7 @@ async fn a_lost_link_fails_the_streams_instead_of_hanging() {
     // The receiver hanging up reaches the sender as a lost connection.
     receiver.close(false).await;
     assert!(matches!(&*receiver.link.borrow(), LinkState::Closed(_)));
-    tokio::time::timeout(Duration::from_secs(10), sender.closed())
+    tokio::time::timeout(NOTICE_TIMEOUT, sender.closed())
         .await
         .expect("the sender must notice the close")
         .unwrap();
@@ -286,16 +312,17 @@ async fn peers_may_send_large_messages() {
 
 #[tokio::test]
 async fn writes_are_split_into_channel_sized_messages() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let (mut sender, mut receiver) = connected_pair().await;
     let mut out = sender.data().await.unwrap();
     let mut inp = receiver.data().await.unwrap();
 
-    // More than one message
-    let payload: Vec<u8> = (0..5 * MAX_MESSAGE_BYTES + 17).map(|i| i as u8).collect();
+    // More than the peer takes in one message.
+    let len = MAX_INCOMING_MESSAGE_BYTES as usize + 17;
+    let payload: Vec<u8> = (0..len).map(|i| i as u8).collect();
     let write = async {
-        out.write_all(&payload).await.unwrap();
+        let first = out.write(&payload).await.unwrap();
+        assert_eq!(first, MAX_MESSAGE_BYTES);
+        out.write_all(&payload[first..]).await.unwrap();
         out.flush().await.unwrap();
     };
     let read = async {

@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use fsend_proto::stats::PATH;
 use fsend_server::Config;
 use serde_json::{Value, json};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool};
@@ -13,7 +14,10 @@ use tokio::{
 };
 
 mod support;
-use support::{Client, owner, start_at};
+use support::{Client, join_served, owner, relay_url, start_at};
+
+/// Characters in a 128-bit token in hex.
+const TOKEN_LEN: usize = 32;
 
 /// A server keeping stats in a fresh database, and that database's path.
 async fn with_stats(dir: &Path) -> (SocketAddr, PathBuf) {
@@ -31,9 +35,9 @@ async fn with_stats_for(dir: &Path, ttl: Duration) -> (SocketAddr, PathBuf) {
     (start_at(config).await, database)
 }
 
-/// Pairs two clients; returns the token the receiver got.
+/// Pairs two clients. Returns the token the receiver got.
 async fn receiver_token(addr: SocketAddr) -> String {
-    let url = format!("ws://{addr}/relay");
+    let url = relay_url(addr);
     let (mut sender, nameplate) = Client::create(&url, &["webrtc"]).await;
     let mut receiver = Client::join(&url, &nameplate, &["webrtc"]).await;
     assert_eq!(
@@ -44,7 +48,8 @@ async fn receiver_token(addr: SocketAddr) -> String {
     let paired = receiver.recv().await;
     assert_eq!(paired["type"], "paired");
     let token = paired["stats_token"].as_str().expect("a token").to_owned();
-    assert!(token.len() == 32 && token.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(token.len() == TOKEN_LEN && token.chars().all(|c| c.is_ascii_hexdigit()));
+
     token
 }
 
@@ -59,9 +64,10 @@ async fn request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16
     stream.write_all((head + body).as_bytes()).await.unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).await.unwrap();
-    let status = response[9..12].parse().unwrap();
-    let body = response.split_once("\r\n\r\n").unwrap().1.to_owned();
-    (status, body)
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+
+    (status, body.to_owned())
 }
 
 /// A browser's report of `bytes` over a direct WebRTC connection.
@@ -71,7 +77,7 @@ fn web_report(token: &str, bytes: i64) -> Value {
 }
 
 async fn report(addr: SocketAddr, report: Value) -> u16 {
-    request(addr, "POST", "/stats", &report.to_string()).await.0
+    request(addr, "POST", PATH, &report.to_string()).await.0
 }
 
 async fn open(database: &Path) -> SqlitePool {
@@ -113,6 +119,7 @@ async fn each_token_counts_one_report() {
             "route": route, "bytes": bytes});
         assert_eq!(report(addr, sent).await, 204);
     }
+
     let again = web_report(&first, 100);
     assert_eq!(report(addr, again).await, 403, "a token is used up");
 
@@ -130,21 +137,22 @@ async fn each_token_counts_one_report() {
 async fn receivers_of_a_served_code_get_a_token_each() {
     let dir = tempfile::tempdir().unwrap();
     let (addr, database) = with_stats(dir.path()).await;
-    let url = format!("ws://{addr}/relay");
+    let url = relay_url(addr);
     let (mut server, nameplate) = Client::serve(&url, &owner().0, &["webrtc"]).await;
     for bytes in [5, 6] {
-        let mut receiver = Client::join(&url, &nameplate, &["webrtc"]).await;
-        let id = server.incoming().await;
-        let mut attached = Client::attach(&url, &nameplate, &id).await;
+        let mut receiver = Client::connect(&url).await;
+        let mut attached = Client::connect(&url).await;
+        let (theirs, ours) =
+            join_served(&mut server, &nameplate, &mut receiver, &mut attached).await;
         assert_eq!(
-            attached.recv().await,
+            ours,
             json!({"type": "paired", "transport": "webrtc"}),
             "the server reports nothing"
         );
-        let paired = receiver.recv().await;
-        let token = paired["stats_token"].as_str().expect("a token");
+        let token = theirs["stats_token"].as_str().expect("a token");
         assert_eq!(report(addr, web_report(token, bytes)).await, 204);
     }
+
     assert_eq!(
         rows(&database).await,
         ["web webrtc direct 5", "web webrtc direct 6"]
@@ -156,7 +164,10 @@ async fn reports_without_a_valid_token_count_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let (addr, database) = with_stats(dir.path()).await;
 
-    assert_eq!(report(addr, web_report(&"0".repeat(32), 1)).await, 403);
+    assert_eq!(
+        report(addr, web_report(&"0".repeat(TOKEN_LEN), 1)).await,
+        403
+    );
     let token = receiver_token(addr).await;
     for (field, value) in [
         ("platform", json!("gameboy")),
@@ -169,7 +180,8 @@ async fn reports_without_a_valid_token_count_nothing() {
         malformed[field] = value;
         assert_eq!(report(addr, malformed).await, 400, "{field}");
     }
-    let (status, _) = request(addr, "POST", "/stats", "not json").await;
+
+    let (status, _) = request(addr, "POST", PATH, "not json").await;
     assert_eq!(status, 400);
     assert_eq!(rows(&database).await, Vec::<String>::new());
 
@@ -214,6 +226,7 @@ async fn totals_count_the_hours_each_window_touches() {
         .await
         .unwrap();
     }
+
     let (hour_of_day,): (i64,) = sqlx::query_as("SELECT CAST(strftime('%H', 'now') AS INTEGER)")
         .fetch_one(&db)
         .await
@@ -242,14 +255,17 @@ async fn totals_count_the_hours_each_window_touches() {
 #[tokio::test]
 async fn without_a_database_there_are_no_tokens_or_reports() {
     let addr = start_at(Config::default()).await;
-    let url = format!("ws://{addr}/relay");
+    let url = relay_url(addr);
     let (mut sender, nameplate) = Client::create(&url, &["webrtc"]).await;
     let mut receiver = Client::join(&url, &nameplate, &["webrtc"]).await;
     let paired = json!({"type": "paired", "transport": "webrtc"});
     assert_eq!(sender.recv().await, paired);
     assert_eq!(receiver.recv().await, paired);
 
-    assert_eq!(report(addr, web_report(&"0".repeat(32), 1)).await, 404);
+    assert_eq!(
+        report(addr, web_report(&"0".repeat(TOKEN_LEN), 1)).await,
+        404
+    );
     assert_eq!(request(addr, "GET", "/transfer-stats", "").await.0, 404);
     assert_eq!(
         request(addr, "GET", "/health", "").await,

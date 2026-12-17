@@ -13,6 +13,9 @@ use super::{
     },
 };
 
+/// Characters of an invalid name an error shows.
+const SHOWN_NAME_CHARS: usize = 64;
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum OfferError {
     #[error("the offer is empty")]
@@ -50,15 +53,18 @@ pub fn validate(offer: &Offer) -> Result<(), OfferError> {
     if offer.entries.is_empty() {
         return Err(OfferError::Empty);
     }
+
     let mut rules = Rules {
         digest_len: offer.checksums.map(Algorithm::digest_len),
         entries: 0,
         total: 0,
         listed: 0,
     };
+
     rules.check(&offer.entries, 0, 0)
 }
 
+/// What the entries checked so far add up to.
 struct Rules {
     digest_len: Option<usize>,
     entries: usize,
@@ -69,38 +75,47 @@ struct Rules {
 impl Rules {
     fn check(&mut self, nodes: &[Node], depth: usize, path_bytes: usize) -> Result<(), OfferError> {
         let mut names = HashSet::with_capacity(nodes.len());
+
         for node in nodes {
             let id = self.entries;
             self.entries += 1;
             if self.entries > MAX_ENTRIES {
                 return Err(OfferError::TooManyEntries);
             }
+
             let invalid = |reason| OfferError::Entry { id, reason };
             let name = node.name();
             if !valid_name(name) {
-                return Err(invalid(EntryError::Name(name.chars().take(64).collect())));
+                let shown = name.chars().take(SHOWN_NAME_CHARS).collect();
+                return Err(invalid(EntryError::Name(shown)));
             }
+
             if depth == MAX_DEPTH {
                 return Err(invalid(EntryError::TooDeep));
             }
+
             // Joined with `/`.
             let path_bytes = path_bytes + usize::from(depth > 0) + name.len();
             if path_bytes > MAX_PATH_BYTES {
                 return Err(invalid(EntryError::TooLong));
             }
+
             self.listed += path_bytes + LISTED_COMPONENT_BYTES * (depth + 1);
             if self.listed > MAX_LISTED_BYTES {
                 return Err(OfferError::PathsTooLong);
             }
+
             if !names.insert(name) {
                 return Err(invalid(EntryError::Duplicate));
             }
+
             match node {
                 Node::File { size, checksum, .. } => {
                     let len = checksum.as_ref().map(|digest| digest.as_bytes().len());
                     if len != self.digest_len {
                         return Err(invalid(EntryError::Checksum));
                     }
+
                     self.total = (self.total.checked_add(*size))
                         .filter(|total| *total <= MAX_TOTAL_BYTES)
                         .ok_or(OfferError::TooLarge)?;
@@ -108,6 +123,7 @@ impl Rules {
                 Node::Dir { entries, .. } => self.check(entries, depth + 1, path_bytes)?,
             }
         }
+
         Ok(())
     }
 }
@@ -123,8 +139,8 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Offer {
-    /// Every entry with its full path, each directory before what it holds;
-    /// an entry's id is its index here.
+    /// Every entry with its full path, each directory before what it holds.
+    /// An entry's id is its index here.
     pub fn flatten(&self) -> Vec<Entry> {
         fn walk(nodes: &[Node], path: &mut Vec<String>, out: &mut Vec<Entry>) {
             for node in nodes {
@@ -143,8 +159,10 @@ impl Offer {
                 path.pop();
             }
         }
+
         let mut out = Vec::new();
         walk(&self.entries, &mut Vec::new(), &mut out);
+
         out
     }
 
@@ -162,6 +180,7 @@ impl Offer {
                 }
             }
         }
+
         self.checksums = Some(algorithm);
         walk(&mut self.entries, &mut digests.into_iter());
     }
@@ -208,6 +227,7 @@ fn check_files(
     files: impl Iterator<Item = (u32, u64)>,
 ) -> Result<(), FileListError> {
     let mut next = 0;
+
     for (id, position) in files {
         let index = id as usize;
         match entries.get(index) {
@@ -220,6 +240,7 @@ fn check_files(
             Some(Entry::File { .. }) => next = index + 1,
         }
     }
+
     Ok(())
 }
 
@@ -266,9 +287,9 @@ mod tests {
         }
     }
 
-    /// `depth` directories, one inside the other, around `inner`.
-    fn nested(depth: usize, inner: Vec<Node>) -> Node {
-        (1..depth).fold(dir("d", inner), |inside, _| dir("d", vec![inside]))
+    /// `depth` directories called `name`, one inside the other, around `inner`.
+    fn nested(name: &str, depth: usize, inner: Vec<Node>) -> Node {
+        (1..depth).fold(dir(name, inner), |inside, _| dir(name, vec![inside]))
     }
 
     #[test]
@@ -307,7 +328,7 @@ mod tests {
             assert!(matches!(reason, EntryError::Name(_)), "{name:?}");
         }
         // Unicode and dots inside a name are fine.
-        assert_eq!(validate(&plain(vec![file("über..txt", 1)])), Ok(()));
+        assert_eq!(validate(&plain(vec![file("\u{fc}ber..txt", 1)])), Ok(()));
         let longest = "x".repeat(MAX_COMPONENT_BYTES);
         assert_eq!(validate(&plain(vec![file(&longest, 1)])), Ok(()));
     }
@@ -329,20 +350,25 @@ mod tests {
     }
 
     #[test]
-    fn limits_hold() {
+    fn limits_are_enforced() {
         assert_eq!(validate(&Offer::default()), Err(OfferError::Empty));
 
-        assert_eq!(validate(&plain(vec![nested(MAX_DEPTH, vec![])])), Ok(()));
         assert_eq!(
-            entry_error(vec![nested(MAX_DEPTH, vec![file("f", 1)])]),
+            validate(&plain(vec![nested("d", MAX_DEPTH, vec![])])),
+            Ok(())
+        );
+        assert_eq!(
+            entry_error(vec![nested("d", MAX_DEPTH, vec![file("f", 1)])]),
             (MAX_DEPTH, EntryError::TooDeep)
         );
 
         // 20 components of 200 bytes and their separators fit, 21 do not.
         let name = "x".repeat(200);
-        let path = |n| (1..n).fold(dir(&name, vec![]), |inside, _| dir(&name, vec![inside]));
-        assert_eq!(validate(&plain(vec![path(20)])), Ok(()));
-        assert_eq!(entry_error(vec![path(21)]), (20, EntryError::TooLong));
+        assert_eq!(validate(&plain(vec![nested(&name, 20, vec![])])), Ok(()));
+        assert_eq!(
+            entry_error(vec![nested(&name, 21, vec![])]),
+            (20, EntryError::TooLong)
+        );
 
         assert_eq!(
             validate(&plain(vec![file("a", MAX_TOTAL_BYTES), file("b", 1)])),
@@ -359,12 +385,10 @@ mod tests {
     #[test]
     fn many_files_deep_down_long_names_are_too_much_to_list() {
         // Each file lists as about 6 KB, though it is a few bytes on the wire.
+        let name = "x".repeat(68);
         let deep = |files: usize| {
             let files = (0..files).map(|i| file(&i.to_string(), 0)).collect();
-            let name = "x".repeat(68);
-            plain(vec![(1..59).fold(dir(&name, files), |inside, _| {
-                dir(&name, vec![inside])
-            })])
+            plain(vec![nested(&name, MAX_DEPTH - 1, files)])
         };
         assert_eq!(validate(&deep(50_000)), Ok(()));
         assert_eq!(validate(&deep(100_000)), Err(OfferError::PathsTooLong));
@@ -456,12 +480,12 @@ mod tests {
 
     #[test]
     fn a_tree_as_deep_as_allowed_survives_the_wire() {
-        let offer = plain(vec![nested(MAX_DEPTH - 1, vec![file("f", 1)])]);
+        let offer = plain(vec![nested("d", MAX_DEPTH - 1, vec![file("f", 1)])]);
         let body = encode(&offer).unwrap();
         assert_eq!(frame::decode_body(&body), Ok(Sealed::Offer(offer)));
 
         // Far deeper, it is refused as it is parsed, before it could exhaust the stack.
-        let deep = plain(vec![nested(1000, vec![])]);
+        let deep = plain(vec![nested("d", 1000, vec![])]);
         let body = frame::encode_body(&Sealed::Offer(deep)).unwrap();
         assert!(frame::decode_body::<Sealed>(&body).is_err());
     }

@@ -18,6 +18,7 @@ const {
     fingerprintRanges,
     flattenOffer,
     Hasher,
+    MAX_BLOCK_BYTES,
     planReceive,
     presentBytes,
     Progress,
@@ -97,7 +98,7 @@ describe("data blocks", () => {
 
     test("a block holds 1 to MAX_BLOCK_BYTES bytes", () => {
         assert.throws(() => encodeBlock(new Uint8Array(0)), /a block holds/);
-        assert.throws(() => encodeBlock(new Uint8Array(1024 * 1024 + 1)), /a block holds/);
+        assert.throws(() => encodeBlock(new Uint8Array(MAX_BLOCK_BYTES + 1)), /a block holds/);
     });
 
     test("a malformed block is an error", () => {
@@ -148,8 +149,8 @@ describe("offer helpers", () => {
     });
 
     test("names sort by code point, as the CLI sorts them", () => {
-        const names = ["b", "B", "a", "\u{1F600}", "\uFF5E", "ä", ""];
-        assert.deepEqual(names.sort(byName), ["", "B", "a", "b", "ä", "\uFF5E", "\u{1F600}"]);
+        const names = ["b", "B", "a", "\u{1F600}", "\uFF5E", "\u00E4", ""];
+        assert.deepEqual(names.sort(byName), ["", "B", "a", "b", "\u00E4", "\uFF5E", "\u{1F600}"]);
     });
 
     test("verified prefixes resume and the rest conflict, like the CLI", () => {

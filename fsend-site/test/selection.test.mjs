@@ -1,128 +1,101 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 
-import { inRoot, sleep } from "./harness/index.mjs";
+import { inRoot, waitFor } from "./harness/index.mjs";
 
 const { createSendSession, createRoot } = await import("./.build/app.mjs");
 
+const FILE_SIZE = 1000;
+const FOLDER_FILES = 12;
+const FOLDER_SIZE = FOLDER_FILES * FILE_SIZE;
+
 /**
- * A directory handle whose files resolve slowly, standing in for a real
- * File System Access walk: `buildOffer` awaits `getFile()` once per file,
- * so a big folder takes far more ticks than a plain File entry, which takes
- * none at all.
+ * A picked folder whose files resolve only once `open()` is called, standing
+ * in for a slow File System Access walk.
  */
-function slowFolder(name, fileCount, delayMs) {
-    const children = new Map();
-    for (let i = 0; i < fileCount; i++) {
-        children.set(`f${i}.bin`, {
-            kind: "file",
-            name: `f${i}.bin`,
-            async getFile() {
-                await sleep(delayMs);
-                return { size: 1000 };
-            },
-        });
-    }
-    return {
+function gatedFolder(name) {
+    let open;
+    const gate = new Promise((resolve) => (open = resolve));
+    const children = Array.from({ length: FOLDER_FILES }, (_, i) => ({
+        kind: "file",
+        name: `f${i}.bin`,
+        async getFile() {
+            await gate;
+            return { size: FILE_SIZE };
+        },
+    }));
+    const handle = {
         kind: "directory",
         name,
-        handle: {
-            kind: "directory",
-            name,
-            async *entries() {
-                for (const [n, h] of children) yield [n, h];
-            },
+        async *entries() {
+            for (const child of children) yield [child.name, child];
         },
     };
+
+    return { entry: { kind: "directory", name, handle }, open };
 }
 
-/** A plain File entry, whose `.size` `buildOffer` reads without awaiting. */
-function fastFile(name, size) {
-    return { kind: "file", name, file: { size } };
-}
+/** A plain File entry, whose size is known at once. */
+const file = (name, size) => ({ kind: "file", name, file: { size } });
 
 /** Every row's name paired with the size shown next to it. */
 const labelled = (session) => session.items().map((item) => [item.entry.name, item.sizeBytes]);
+
+/** Lets every measurement that can finish do so. */
+const settle = () => new Promise(setImmediate);
 
 const withSession = (body) => inRoot(createRoot, createSendSession, body);
 
 describe("selection sizing", () => {
     test("a slow tree walk cannot mislabel a newer selection", async () => {
         await withSession(async (session) => {
-            // A folder that takes many ticks to measure, then immediately a plain
-            // file that takes none, so the second measurement resolves first.
-            session.add([slowFolder("big", 12, 4)]);
-            session.add([fastFile("quick.txt", 500)]);
+            const folder = gatedFolder("big");
+            session.add([folder.entry]);
+            session.add([file("quick.txt", 500)]);
+            await waitFor(() => labelled(session)[1][1] !== null, { label: "quick.txt" });
+            assert.deepEqual(labelled(session), [
+                ["big", null],
+                ["quick.txt", 500],
+            ]);
+            assert.equal(session.selectionSizeBytes(), 500, "an unmeasured row adds nothing");
 
-            await sleep(400);
-
-            assert.deepEqual(
-                labelled(session),
-                [
-                    ["big", 12 * 1000],
-                    ["quick.txt", 500],
-                ],
-                "each row must carry its own size, whatever order they finished in",
-            );
-            assert.equal(
-                session.selectionSizeBytes(),
-                12 * 1000 + 500,
-                "total must include both the folder and the file",
-            );
+            folder.open();
+            await settle();
+            assert.deepEqual(labelled(session), [
+                ["big", FOLDER_SIZE],
+                ["quick.txt", 500],
+            ]);
+            assert.equal(session.selectionSizeBytes(), FOLDER_SIZE + 500);
         });
     });
 
     test("a removal is not undone by an in-flight measurement", async () => {
         await withSession(async (session) => {
-            session.add([slowFolder("big", 12, 4), fastFile("quick.txt", 500)]);
-            // Remove the folder while its walk is still running.
-            session.add([fastFile("second.txt", 700)]);
+            const folder = gatedFolder("big");
+            session.add([folder.entry, file("quick.txt", 500)]);
+            session.add([file("second.txt", 700)]);
             session.remove(0);
 
-            await sleep(400);
-            assert.deepEqual(
-                labelled(session),
-                [
-                    ["quick.txt", 500],
-                    ["second.txt", 700],
-                ],
-                "the removed folder must not come back when its walk lands",
-            );
-            assert.equal(
-                session.selectionSizeBytes(),
-                500 + 700,
-                "total must reflect the removal, not the pre-removal selection",
-            );
+            folder.open();
+            await settle();
+            assert.deepEqual(labelled(session), [
+                ["quick.txt", 500],
+                ["second.txt", 700],
+            ]);
+            assert.equal(session.selectionSizeBytes(), 500 + 700);
         });
     });
 
     test("going back keeps the selection, which is still measured", async () => {
         await withSession(async (session) => {
-            session.add([slowFolder("big", 12, 4)]);
+            const folder = gatedFolder("big");
+            session.add([folder.entry]);
             session.reset();
 
-            await sleep(400);
-            assert.deepEqual(labelled(session), [["big", 12 * 1000]]);
-            assert.equal(session.selectionSizeBytes(), 12 * 1000);
-        });
-    });
-
-    test("a size is shown as pending until its walk finishes", async () => {
-        await withSession(async (session) => {
-            session.add([slowFolder("big", 12, 20)]);
-            assert.deepEqual(
-                labelled(session),
-                [["big", null]],
-                "the row appears immediately, with no size yet",
-            );
-            assert.equal(
-                session.selectionSizeBytes(),
-                0,
-                "an unmeasured item contributes nothing to the total",
-            );
-
-            await sleep(600);
-            assert.deepEqual(labelled(session), [["big", 12 * 1000]]);
+            folder.open();
+            await settle();
+            assert.deepEqual(labelled(session), [["big", FOLDER_SIZE]]);
+            assert.equal(session.selectionSizeBytes(), FOLDER_SIZE);
         });
     });
 });

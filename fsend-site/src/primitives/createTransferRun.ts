@@ -51,5 +51,10 @@ export function createTransferRun() {
 export function stepOf(state: string, first: string): number {
     if (state === first) return 0;
     if (state === "transferring" || state === "completed") return 2;
+
     return 1;
 }
+
+/** 0-100, and `empty` when there is nothing to do. */
+export const percentOf = (done: number, total: number, empty = 100) =>
+    total > 0 ? Math.min(100, (done / total) * 100) : empty;

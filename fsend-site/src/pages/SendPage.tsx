@@ -1,10 +1,10 @@
-import { onMount, Show } from "solid-js";
+import { onMount, Show, type JSX } from "solid-js";
 import { useNavigate } from "@solidjs/router";
 import { Title, Meta, Link } from "@solidjs/meta";
 import { FiSend } from "solid-icons/fi";
 import { SITE_URL } from "../lib/links";
-import { ALGORITHM_NAMES, MAX_RECEIVERS } from "../lib/proto";
-import { formatBytes, plural } from "../lib/format";
+import { ALGORITHM_NAMES, MAX_RECEIVERS, SERVE_TIME_MS } from "../lib/proto";
+import { MS_PER_HOUR, formatBytes, plural } from "../lib/format";
 import { pickFiles, pickDirectory, handleDrop } from "../lib/files/source";
 import { takePendingDrop } from "../lib/pendingDrop";
 import { createSendSession } from "../primitives/createSendSession";
@@ -20,6 +20,32 @@ import { TransferProgress } from "../components/TransferProgress";
 import { ErrorCard } from "../components/ErrorCard";
 import { Button } from "../components/Button";
 import { Busy } from "../components/Busy";
+import { Finished } from "../components/Finished";
+
+/** A checkbox, with its name in bold before what it does. */
+function Toggle(props: {
+    label: string;
+    checked: boolean;
+    onChange: (checked: boolean) => void;
+    class?: string;
+    children: JSX.Element;
+}) {
+    return (
+        <label
+            class={`w-full max-w-[620px] flex items-start gap-2.5 text-sm text-ink-dim cursor-pointer ${props.class ?? ""}`}
+        >
+            <input
+                type="checkbox"
+                checked={props.checked}
+                onChange={(e) => props.onChange(e.currentTarget.checked)}
+                class="mt-0.5 w-4 h-4 shrink-0 accent-accent cursor-pointer"
+            />
+            <span>
+                <span class="font-semibold text-ink">{props.label}</span> - {props.children}
+            </span>
+        </label>
+    );
+}
 
 export function SendPage() {
     const navigate = useNavigate();
@@ -36,6 +62,7 @@ export function SendPage() {
         if (dropped.length > 0) send.add(dropped);
     });
     const isDragging = () => dragActive() && send.state() === "selecting";
+    const empty = () => send.entries().length === 0;
 
     const exitGuard = createExitGuard(send.isTransferring);
 
@@ -43,14 +70,18 @@ export function SendPage() {
         try {
             const picked = await pickFiles();
             if (picked.length > 0) send.add(picked);
-        } catch {}
+        } catch {
+            // Picker dismissed.
+        }
     };
 
     const addFolder = async () => {
         try {
             const folder = await pickDirectory();
             if (folder) send.add([folder]);
-        } catch {}
+        } catch {
+            // Picker dismissed.
+        }
     };
 
     const goBack = () => navigate("/");
@@ -84,7 +115,7 @@ export function SendPage() {
 
                 <Show when={send.state() === "selecting"}>
                     <div class="flex flex-col items-center gap-3 pt-10 pb-2">
-                        <Show when={send.entries().length === 0}>
+                        <Show when={empty()}>
                             <Logo
                                 tint="flame"
                                 class={`w-14 mb-1.5 transition-opacity duration-150 ${
@@ -103,7 +134,7 @@ export function SendPage() {
                             <p class="text-[14.5px] text-ink-dim text-center">No size limits</p>
                         </Show>
 
-                        <Show when={send.entries().length > 0}>
+                        <Show when={!empty()}>
                             <div class="w-full max-w-[620px]">
                                 <FileList
                                     items={send.items()}
@@ -124,44 +155,32 @@ export function SendPage() {
 
                         <div class="flex flex-wrap justify-center gap-2.5 mt-4">
                             {/* Primary until something is selected. */}
-                            <Button
-                                tone={send.entries().length === 0 ? "accent" : "neutral"}
-                                onClick={addFiles}
-                            >
+                            <Button tone={empty() ? "accent" : "neutral"} onClick={addFiles}>
                                 Browse Files
                             </Button>
                             <Button onClick={addFolder}>Browse Folder</Button>
                         </div>
 
-                        <Show when={send.entries().length > 0}>
-                            <label class="w-full max-w-[620px] mt-2 flex items-start gap-2.5 text-sm text-ink-dim cursor-pointer">
-                                <input
-                                    type="checkbox"
-                                    checked={send.checksums()}
-                                    onChange={(e) => send.setChecksums(e.currentTarget.checked)}
-                                    class="mt-0.5 w-4 h-4 shrink-0 accent-accent cursor-pointer"
-                                />
-                                <span>
-                                    <span class="font-semibold text-ink">Include Checksums</span> -
-                                    Compute {ALGORITHM_NAMES[send.algorithm]} checksums for each
-                                    file. This may take some time for larger files.
-                                </span>
-                            </label>
-                            <label class="w-full max-w-[620px] flex items-start gap-2.5 text-sm text-ink-dim cursor-pointer">
-                                <input
-                                    type="checkbox"
-                                    checked={send.serve()}
-                                    onChange={(e) => send.setServe(e.currentTarget.checked)}
-                                    class="mt-0.5 w-4 h-4 shrink-0 accent-accent cursor-pointer"
-                                />
-                                <span>
-                                    <span class="font-semibold text-ink">Keep Serving</span> - Keep
-                                    the files available under one code for up to 72 hours, so anyone
-                                    with it can download them, up to {MAX_RECEIVERS} at once. They
-                                    also see your IP address. This tab has to stay open while
-                                    serving.
-                                </span>
-                            </label>
+                        <Show when={!empty()}>
+                            <Toggle
+                                label="Include Checksums"
+                                checked={send.checksums()}
+                                onChange={send.setChecksums}
+                                class="mt-2"
+                            >
+                                Compute {ALGORITHM_NAMES[send.algorithm]} checksums for each file.
+                                This may take some time for larger files.
+                            </Toggle>
+                            <Toggle
+                                label="Keep Serving"
+                                checked={send.serve()}
+                                onChange={send.setServe}
+                            >
+                                Keep the files available under one code for up to{" "}
+                                {SERVE_TIME_MS / MS_PER_HOUR} hours, so anyone with it can download
+                                them, up to {MAX_RECEIVERS} at once. They also see your IP address.
+                                This tab has to stay open while serving.
+                            </Toggle>
                             <Show when={send.serve()}>
                                 <input
                                     type="text"
@@ -218,8 +237,7 @@ export function SendPage() {
                 </Show>
 
                 <Show when={send.state() === "served"}>
-                    <div class="text-center flex flex-col items-center gap-3 pt-6">
-                        <p class="text-ok font-semibold text-lg">Serving Ended</p>
+                    <Finished title="Serving Ended" onHome={goBack} class="pt-6">
                         <p class="text-sm text-ink-dim max-w-[520px]">
                             The time is up.{" "}
                             {plural(send.status()?.done ?? 0, "receiver", "receivers")} got the
@@ -227,10 +245,7 @@ export function SendPage() {
                             same code again, use the key{" "}
                             <span class="font-mono text-ink">{send.servedKey()}</span>.
                         </p>
-                        <Button tone="accent" onClick={goBack}>
-                            Back to Home
-                        </Button>
-                    </div>
+                    </Finished>
                 </Show>
 
                 <Show when={send.state() === "handshaking"}>
@@ -254,14 +269,7 @@ export function SendPage() {
                     />
 
                     <Show when={send.state() === "completed"}>
-                        <div class="text-center">
-                            <p class="text-ok font-semibold text-lg mb-4">
-                                All files sent successfully!
-                            </p>
-                            <Button tone="accent" onClick={goBack}>
-                                Back to Home
-                            </Button>
-                        </div>
+                        <Finished title="All files sent successfully!" onHome={goBack} />
                     </Show>
                 </Show>
 

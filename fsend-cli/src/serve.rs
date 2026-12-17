@@ -4,16 +4,14 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use colored::Colorize;
-use fsend_core::{
-    CancellationToken, Client, Error, ServeEvent, ServeOptions, ServeStatus, build_offer,
-};
+use fsend_core::{CancellationToken, Client, Error, ServeEvent, ServeOptions, ServeStatus};
 use fsend_proto::code::{Code, ServeKey};
 use fsend_proto::peer::checksum::Algorithm;
 use fsend_proto::peer::{Node, Offer};
 use indicatif::{HumanBytes, ProgressBar, ProgressStyle};
 use url::Url;
 
-use crate::{add_checksums, show_code};
+use crate::{counted, offer, show_code};
 
 /// How often the status line may change.
 const REFRESH: Duration = Duration::from_secs(1);
@@ -21,18 +19,16 @@ const REFRESH: Duration = Duration::from_secs(1);
 /// a receiver finishes first.
 const PRINT_EVERY: Duration = Duration::from_secs(60);
 
+/// Serves `files` under the code of `key`, or a new one, until the time is up.
 pub async fn run_serve(
     client: &Client,
     download_url: &Url,
-    files: Vec<PathBuf>,
+    files: &[PathBuf],
     key: Option<ServeKey>,
     options: ServeOptions,
     checksums: Option<Algorithm>,
 ) -> Result<(), Error> {
-    let mut outgoing = build_offer(&files)?;
-    if let Some(algorithm) = checksums {
-        add_checksums(&mut outgoing, algorithm).await?;
-    }
+    let outgoing = offer(files, checksums).await?;
     let key = key.unwrap_or_else(ServeKey::random);
     let offered = offered(outgoing.offer());
 
@@ -41,6 +37,7 @@ pub async fn run_serve(
         if let ServeEvent::Serving { code, .. } = event {
             show_serving(code, &offered, download_url, &key);
         }
+
         lock(&status).record(event);
     };
     let style = ProgressStyle::with_template("{wide_msg}").expect("the template is valid");
@@ -62,10 +59,11 @@ pub async fn run_serve(
     let status = lock(&status);
     println!(
         "Time is up: {} got the files, {} sent.",
-        receivers(status.done),
+        counted(status.done, "receiver", "receivers"),
         HumanBytes(status.sent)
     );
     println!("To serve under the same code again, run with --key {key}");
+
     Ok(())
 }
 
@@ -87,6 +85,7 @@ async fn show_status(status: &Mutex<ServeStatus>, line: &ProgressBar) -> Infalli
     let mut ticks = tokio::time::interval(REFRESH);
     let mut shown = String::new();
     let mut printed = None;
+
     loop {
         ticks.tick().await;
         let now = Instant::now();
@@ -99,6 +98,7 @@ async fn show_status(status: &Mutex<ServeStatus>, line: &ProgressBar) -> Infalli
             let finished = (status.done, status.failed);
             (status_line(&status, rate, left), finished)
         };
+
         if line.is_hidden() {
             let due = printed.is_none_or(|(at, was)| was != finished || now - at >= PRINT_EVERY);
             if due {
@@ -125,6 +125,7 @@ fn status_line(status: &ServeStatus, rate: u64, left: Duration) -> String {
     if status.receiving > 0 {
         parts.push(format!("{} receiving", status.receiving));
     }
+
     let minutes = left.as_secs() / 60;
     parts.extend([
         format!("{} done", status.done),
@@ -134,30 +135,20 @@ fn status_line(status: &ServeStatus, rate: u64, left: Duration) -> String {
     if status.failed > 0 {
         parts.push(format!("{} failed", status.failed));
     }
+
     if status.turned_away > 0 {
         parts.push(format!("{} turned away", status.turned_away));
     }
+
     parts.join(" | ")
 }
 
 /// E.g. `2 entries (3.00 MiB)`.
 fn offered(offer: &Offer) -> String {
     let size = offer.entries.iter().map(Node::size).sum();
-    format!("{} ({})", entries(offer.entries.len()), HumanBytes(size))
-}
+    let entries = counted(offer.entries.len(), "entry", "entries");
 
-fn entries(count: usize) -> String {
-    match count {
-        1 => "1 entry".into(),
-        n => format!("{n} entries"),
-    }
-}
-
-fn receivers(count: usize) -> String {
-    match count {
-        1 => "1 receiver".into(),
-        n => format!("{n} receivers"),
-    }
+    format!("{entries} ({})", HumanBytes(size))
 }
 
 #[cfg(test)]

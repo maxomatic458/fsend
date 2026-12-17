@@ -3,6 +3,9 @@ import { MetaProvider } from "@solidjs/meta";
 import { StaticRouter } from "@solidjs/router";
 import { routes } from "./routes";
 
+/** Every page, for the prerender to walk. */
+export const PATHS = routes.map((route) => route.path);
+
 /**
  * Renders one route to static HTML at build time. `head` holds the tags the
  * page declared through @solidjs/meta, already deduplicated.

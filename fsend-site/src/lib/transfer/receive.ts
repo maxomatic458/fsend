@@ -1,8 +1,7 @@
 import { CONCURRENT_FILES } from "../../config";
 import { connectReceiver, pairReceiver, type Link } from "../transport/session";
 import type { Relay } from "../transport/relay";
-import { getConnectionType } from "../transport/webrtc";
-import { entrySize, fingerprintOf, topIndices } from "../files/tree";
+import { acceptedBytes, entrySize, fingerprintOf, topIndices } from "../files/tree";
 import {
     ACK_INTERVAL_MS,
     ACK_STEP,
@@ -27,11 +26,14 @@ import {
     Peer,
     TransferFailure,
     type ReceiverPeer,
-    messageOf,
+    announceConnectionType,
+    asProtocolError,
     protocolError,
     transferring,
     unexpected,
+    untilAborted,
 } from "./peer";
+import { messageOf } from "../format";
 import { NotEnoughRoom, type Asking, type TransferSink } from "./sinks";
 import type { TransferListener } from "./events";
 import { createCodec, type BlockCodec } from "./codec";
@@ -41,13 +43,13 @@ import { reportReceived } from "./report";
 const SENDER_IDLE = "the sender stopped sending";
 
 export interface ReceiveOptions {
-    /// Where the transfer goes instead if `sink` has no room for it.
+    /** Where the transfer goes instead if `sink` has no room for it. */
     fallback?: () => TransferSink;
-    /// Resolves once the user would rather not wait for the browser to allow more room.
+    /** Resolves once the user would rather not wait for the browser to allow more room. */
     skipAsking?: Promise<void>;
 }
 
-/// Receives a transfer into `sink`; files there that differ from the offer are handled by `policy`.
+/** Receives a transfer into `sink`. Files there that differ from the offer are handled by `policy`. */
 export async function runReceive(
     code: string,
     sink: TransferSink,
@@ -78,12 +80,10 @@ export async function runReceive(
             relay.reject();
             throw new TransferFailure("Transfer rejected");
         }
+
         link = await connectReceiver(relay, abort);
         relay = null;
-
-        getConnectionType(link.pc)
-            .then((kind) => emit({ type: "connectionType", kind }))
-            .catch(() => {});
+        announceConnectionType(link, emit);
 
         const peer = Peer.receiver(link, abort);
         const entries = flattenOffer(offer);
@@ -106,7 +106,7 @@ export async function runReceive(
     }
 }
 
-/** Whether the user takes `offer`; fails if the sender leaves or the user cancels meanwhile. */
+/** Whether the user takes `offer`. Fails if the sender leaves or the user cancels meanwhile. */
 function decide(
     offer: Offer,
     relay: Relay,
@@ -115,6 +115,7 @@ function decide(
 ): Promise<boolean> {
     const ended = relay.ended();
     ended.catch(() => {});
+
     return Promise.race([
         new Promise<boolean>((resolve) =>
             emit({
@@ -125,11 +126,7 @@ function decide(
             }),
         ),
         ended,
-        new Promise<never>((_, reject) => {
-            const aborted = () => reject(new DOMException("Aborted", "AbortError"));
-            if (abort.aborted) aborted();
-            else abort.addEventListener("abort", aborted, { once: true });
-        }),
+        untilAborted(abort),
     ]);
 }
 
@@ -148,11 +145,9 @@ async function receive(
         start: () => emit({ type: "askingStorage" }),
         skipped: skipAsking ?? new Promise(() => {}),
     };
+
     try {
-        const remaining = files.reduce(
-            (n, { id, offset }) => n + entrySize(entries[id]) - offset,
-            0,
-        );
+        const remaining = acceptedBytes(entries, files);
         await Promise.race([sink.reserve(remaining, asking), peer.stopped]);
     } catch (err) {
         if (!(err instanceof NotEnoughRoom) || !fallback) throw err;
@@ -161,12 +156,14 @@ async function receive(
         emit({ type: "heldInMemory" });
         ({ plan, files } = await planFor(peer, sink, offer, entries, policy));
     }
+
     // Before accepting, as the sender then waits for acks only so long.
     for (const { id, offset } of files) {
         if (offset > 0) {
             await Promise.race([sink.reopen(entries[id].path, offset), peer.stopped]);
         }
     }
+
     const algorithm = offer.checksums;
     const receiving = files.some(({ id, offset }) => entrySize(entries[id]) > offset);
     const codec = receiving || algorithm ? await createCodec() : undefined;
@@ -184,6 +181,7 @@ async function receive(
             );
             await Promise.race([checked, peer.stopped]);
         }
+
         peer.send({ type: "accept", files, window: WINDOW });
         emit(transferring(offer, entries, files));
         if (plan.conflicts.length > 0) {
@@ -197,6 +195,7 @@ async function receive(
                 skipped: plan.conflicts.length - replaced,
             });
         }
+
         for (const id of plan.dirs) await sink.createDir(entries[id].path);
         await receiveData(peer, sink, entries, files, codec, algorithm, emit);
     } finally {
@@ -221,6 +220,7 @@ async function planFor(
     const checked = filesToCheck(entries, local);
     const verified = checked.length === 0 ? [] : await verify(peer, sink, entries, checked);
     const plan = planReceive(entries, local, verified);
+
     return { plan, files: acceptPlan(plan, policy) };
 }
 
@@ -246,6 +246,7 @@ async function receiveData(
             await expectChecksum(codec!, algorithm, entries[id], id, sink.mismatchAdvice);
         }
     };
+
     let written = 0;
     let acked = 0;
     let ackedAt = performance.now();
@@ -260,17 +261,15 @@ async function receiveData(
             const first = await peer.receive(IDLE_TIMEOUT_MS, SENDER_IDLE);
             // The sender says nothing while it sends.
             if (!(first instanceof Uint8Array)) throw unexpected(first);
+
             const chunks = [first];
             for (let more = peer.pollData(); more; more = peer.pollData()) {
                 chunks.push(more);
             }
-            let batch;
-            try {
-                // The sender keeps within the window from what is written.
-                batch = await codec!.decode(chunks, written + WINDOW - decoded);
-            } catch (err) {
-                throw protocolError(messageOf(err));
-            }
+
+            // The sender keeps within the window from what is written.
+            const budget = written + WINDOW - decoded;
+            const batch = await asProtocolError(() => codec!.decode(chunks, budget));
             blocks.push(...batch.blocks);
             empty = batch.empty;
             decoded += batch.blocks.reduce((n, block) => n + block.length, 0);
@@ -282,6 +281,7 @@ async function receiveData(
                 arrived = now;
             }
         }
+
         return blocks.shift()!;
     };
     const wrote = (n: number) => {
@@ -306,12 +306,14 @@ async function receiveData(
         const size = entrySize(entry);
         const rest = size - offset;
         if (rest > 0 && !pending) pending = await nextBlock();
-        // A file that has arrived in full
+
+        // A file that has arrived in full.
         if (rest <= (pending?.length ?? 0)) {
             const data = pending?.subarray(0, rest) ?? new Uint8Array(0);
             if (pending) {
                 pending = rest < pending.length ? pending.subarray(rest) : undefined;
             }
+
             hash(id, data);
             const done = Promise.all([sink.writeFile(entry.path, offset, data), check(id)]).then(
                 () => {},
@@ -321,9 +323,11 @@ async function receiveData(
             if (writing.length >= CONCURRENT_FILES) await settle();
             continue;
         }
+
         // Written as it arrives, once the files before it are done.
         while (writing.length > 0) await settle();
         await sink.open(entry.path, offset);
+
         for (let position = offset; position < size;) {
             const block = pending ?? (await nextBlock());
             const n = Math.min(block.length, size - position);
@@ -334,16 +338,18 @@ async function receiveData(
             position += n;
             wrote(n);
         }
+
         await sink.closeFile();
         await check(id);
     }
+
     while (writing.length > 0) await settle();
     if (pending || blocks.length > 0 || !empty) {
         throw protocolError("the sender sent more bytes than accepted");
     }
 }
 
-/** Asks the sender for fingerprints of the `checked` files; returns the ids of those that match ours. */
+/** Asks the sender for fingerprints of the `checked` files. Returns the ids of those that match ours. */
 async function verify(
     peer: ReceiverPeer,
     sink: TransferSink,
@@ -356,10 +362,12 @@ async function verify(
     if (answer.hashes.length !== checked.length) {
         throw protocolError("the hashes do not match the check");
     }
+
     const verified = [];
     for (const [i, { id, len }] of checked.entries()) {
         const ours = await fingerprintOf(await sink.read(entries[id].path), len);
         if (ours === answer.hashes[i]) verified.push(id);
     }
+
     return verified;
 }

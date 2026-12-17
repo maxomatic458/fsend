@@ -45,7 +45,7 @@ pub enum Event<'a> {
         done: u64,
         total: u64,
     },
-    /// The files to move, each from its offset; the rest are there or skipped.
+    /// The files to move, each from its offset. The rest are there or skipped.
     Started(&'a [AcceptedFile]),
     /// `bytes` more of file `id` moved.
     Progress {
@@ -81,7 +81,7 @@ pub trait Transport: Send {
     async fn control(&mut self) -> Result<Box<dyn ByteStream>, Error>;
     /// The sender writes to it first.
     async fn data(&mut self) -> Result<Box<dyn ByteStream>, Error>;
-    /// Resolves once the peer has hung up; `Ok` if it was done.
+    /// Resolves once the peer has hung up, `Ok` if it was done.
     async fn closed(&mut self) -> Result<(), Error>;
     async fn close(&mut self, ok: bool);
 }
@@ -102,16 +102,20 @@ pub fn build_offer(paths: &[PathBuf]) -> Result<Outgoing, Error> {
     if !missing.is_empty() {
         return Err(Error::PathsNotFound(missing));
     }
+
     let mut named = (paths.iter())
         .map(|path| Ok((entry_name(path)?, path.clone())))
         .collect::<io::Result<Vec<_>>>()?;
     named.sort_by(|a, b| a.0.cmp(&b.0));
     let mut outgoing = Outgoing::default();
+
     for (name, path) in named {
         let node = outgoing.add(&path, name, 1)?;
         outgoing.offer.entries.push(node);
     }
+
     outgoing.encode()?;
+
     Ok(outgoing)
 }
 
@@ -129,6 +133,16 @@ impl Outgoing {
         Ok(())
     }
 
+    /// Each file's source and size, in offer order.
+    pub(crate) fn files(&self) -> Vec<(PathBuf, u64)> {
+        let entries = self.offer.flatten();
+
+        (entries.iter().zip(&self.sources))
+            .filter(|(entry, _)| !entry.is_dir())
+            .map(|(entry, source)| (source.clone(), entry.size()))
+            .collect()
+    }
+
     fn add(&mut self, source: &Path, name: String, depth: usize) -> Result<Node, Error> {
         // Symlinked directories can loop.
         if depth > MAX_DEPTH {
@@ -137,6 +151,7 @@ impl Outgoing {
                 reason: EntryError::TooDeep,
             }));
         }
+
         let metadata = std::fs::metadata(source)?;
         self.sources.push(source.to_path_buf());
         if metadata.is_file() {
@@ -146,6 +161,7 @@ impl Outgoing {
                 checksum: None,
             });
         }
+
         let mut children = std::fs::read_dir(source)?
             .map(|child| {
                 let child = child?;
@@ -159,6 +175,7 @@ impl Outgoing {
         let entries = (children.into_iter())
             .map(|(name, path)| self.add(&path, name, depth + 1))
             .collect::<Result<_, _>>()?;
+
         Ok(Node::Dir { name, entries })
     }
 }
@@ -177,12 +194,14 @@ fn entry_name(path: &Path) -> io::Result<String> {
                 )
             })?,
     };
+
     Ok(name.to_string_lossy().into_owned())
 }
 
 /// Each name must be a plain file name here.
 fn local_path(root: &Path, path: &[String]) -> io::Result<PathBuf> {
     let mut out = root.to_path_buf();
+
     for name in path {
         let mut components = Path::new(name).components();
         match (components.next(), components.next()) {
@@ -195,6 +214,7 @@ fn local_path(root: &Path, path: &[String]) -> io::Result<PathBuf> {
             }
         }
     }
+
     Ok(out)
 }
 
@@ -208,6 +228,7 @@ async fn open_for_receive(path: &Path, offset: u64) -> io::Result<File> {
     if offset > 0 {
         file.seek(io::SeekFrom::Start(offset)).await?;
     }
+
     Ok(file)
 }
 
@@ -231,6 +252,7 @@ fn fingerprint(path: &Path, len: u64) -> io::Result<Fingerprint> {
     use std::io::{Read, Seek};
     let mut file = std::fs::File::open(path)?;
     let mut sampled = Vec::new();
+
     for (start, end) in Fingerprint::ranges(len) {
         file.seek(io::SeekFrom::Start(start))?;
         let want = end - start;
@@ -241,6 +263,7 @@ fn fingerprint(path: &Path, len: u64) -> io::Result<Fingerprint> {
             ));
         }
     }
+
     Ok(Fingerprint::of(&sampled))
 }
 
@@ -257,6 +280,7 @@ fn report(error: &Error) -> Option<ErrorReport> {
         Error::Internal(what) => (ErrorCode::Internal, what.to_string()),
         _ => return None,
     };
+
     Some(ErrorReport { code, message })
 }
 
@@ -366,12 +390,13 @@ async fn goodbye<Out: Message + Debug, In: PeerMessage>(
             match control.recv().await {
                 Ok(message) if message.is_final() => return,
                 Ok(_) => {}
-                // Nothing more will arrive; wait for the hang-up.
+                // Nothing more will arrive, so wait for the hang-up.
                 Err(Error::Protocol(_)) => std::future::pending().await,
                 Err(_) => return,
             }
         }
     };
+
     let _ = timeout(GOODBYE_TIMEOUT, async {
         tokio::select! {
             _ = transport.closed() => {}
@@ -399,6 +424,7 @@ async fn explain<Out: Message + Debug, In: PeerMessage>(
     {
         goodbye(transport, control).await;
     }
+
     result
 }
 
@@ -456,6 +482,7 @@ pub async fn send_files(
         Err(e) => Err(e),
     };
     transport.close(result.is_ok()).await;
+
     result
 }
 
@@ -478,6 +505,7 @@ async fn send(
         control.send(&SenderMessage::Hashes { hashes }).await?;
         answer = decision(control, decide_within).await?;
     }
+
     let (files, size) = match answer {
         ReceiverMessage::Accept { files, window } => (files, window),
         other => return Err(other.unexpected()),
@@ -485,6 +513,7 @@ async fn send(
     if size < MIN_WINDOW {
         return Err(protocol("the receiver's window is too small"));
     }
+
     offer::check_accept(entries, &files).map_err(protocol)?;
     on_event(Event::Started(&files));
 
@@ -499,6 +528,7 @@ async fn send(
         let mut data = transport.data().await?;
         // Blocks in order, compressed a few at a time.
         let mut encoding = FuturesOrdered::new();
+
         loop {
             while encoding.len() < COMPRESS_WORKERS && !reader.is_done() && window.room() > 0 {
                 let bytes = reader.read(window.room()).await?;
@@ -507,10 +537,12 @@ async fn send(
                     (block::encode(&bytes, compress), bytes.len() as u64)
                 }));
             }
+
             let Some(encoded) = encoding.next().await else {
                 if reader.is_done() {
                     break;
                 }
+
                 let message = control
                     .recv_within(IDLE_TIMEOUT, Timeout::ReceiverIdle)
                     .await?;
@@ -538,6 +570,7 @@ async fn send(
                 Err(_) => return Err(Error::Timeout(Timeout::ReceiverIdle)),
             }
         }
+
         timeout(IDLE_TIMEOUT, data.shutdown())
             .await
             .map_err(|_| Error::Timeout(Timeout::ReceiverIdle))??;
@@ -591,6 +624,7 @@ impl<'a> BlockReader<'a> {
         let len = max.min(self.left).min(MAX_BLOCK_BYTES as u64) as usize;
         let mut bytes = vec![0; len];
         let mut filled = 0;
+
         while filled < len {
             let (file, left) = match &mut self.current {
                 Some((file, left)) if *left > 0 => (file, left),
@@ -606,13 +640,16 @@ impl<'a> BlockReader<'a> {
                     continue;
                 }
             };
+
             let n = (*left).min((len - filled) as u64);
             file.read_exact(&mut bytes[filled..filled + n as usize])
                 .await?;
             filled += n as usize;
             *left -= n;
         }
+
         self.left -= len as u64;
+
         Ok(bytes)
     }
 }
@@ -637,6 +674,7 @@ impl Window {
         on_written: &mut (dyn FnMut(usize) + Send),
     ) -> Result<(), Error> {
         let mut written = 0;
+
         while written < frame.len() {
             let piece = &frame[written..frame.len().min(written + BUF_SIZE)];
             tokio::select! {
@@ -650,6 +688,7 @@ impl Window {
                 message = control.recv() => self.ack(message?)?,
             }
         }
+
         Ok(())
     }
 
@@ -667,6 +706,7 @@ impl Window {
                 }
             }
         };
+
         timeout(GOODBYE_TIMEOUT, said)
             .await
             .ok()
@@ -703,6 +743,7 @@ pub async fn receive_files(
             if let Some(mut file) = open {
                 let _ = file.flush().await;
             }
+
             let cancel = ReceiverMessage::Cancel(Cancel { reason: None });
             explain(
                 transport,
@@ -716,6 +757,7 @@ pub async fn receive_files(
         Err(e) => Err(e),
     };
     transport.close(result.is_ok()).await;
+
     result
 }
 
@@ -739,11 +781,13 @@ async fn receive(
     } else {
         verify(control, &paths, checked).await?
     };
+
     let plan = resume::plan(entries, &local, &verified);
     let policy = match plan.conflicts.is_empty() {
         true => ConflictPolicy::Skip,
         false => handler.resolve(entries, &plan.conflicts).await,
     };
+
     let files = plan.accept(policy);
     let mut hashers = match offer.checksums {
         Some(algorithm) => {
@@ -758,6 +802,7 @@ async fn receive(
         }
         None => None,
     };
+
     let accept = ReceiverMessage::Accept {
         files: files.clone(),
         window: WINDOW,
@@ -768,6 +813,7 @@ async fn receive(
     for &id in &plan.dirs {
         tokio::fs::create_dir_all(&paths[id as usize]).await?;
     }
+
     let mut incoming = if remaining(entries, &files) > 0 {
         let stream = tokio::select! {
             stream = timeout(IDLE_TIMEOUT, transport.data()) => {
@@ -779,7 +825,9 @@ async fn receive(
     } else {
         None
     };
+
     let mut progress = Progress::new(entries, &files);
+
     for &AcceptedFile { id, offset } in &files {
         let id = id as usize;
         let size = entries[id].size();
@@ -799,18 +847,21 @@ async fn receive(
             }
             None => Ok(()),
         };
+
         // Keeps even a partial file, for a later session to resume.
         let flushed = file.flush().await;
         received?;
         flushed?;
         finish_received_file(file, size).await?;
         *open = None;
+
         if let Some(hasher) = hasher
             && Some(&hasher.finish()) != entries[id].checksum()
         {
             return Err(Error::ChecksumMismatch(paths[id].clone()));
         }
     }
+
     if incoming.is_some_and(|incoming| !incoming.is_empty()) {
         return Err(protocol("the sender sent more bytes than accepted"));
     }
@@ -828,7 +879,7 @@ struct Present<'a> {
 }
 
 impl Present<'_> {
-    /// Checks complete files; returns a hasher per accepted file, fed what is here.
+    /// Checks complete files. Returns a hasher per accepted file, fed what is here.
     async fn check(
         &self,
         algorithm: Algorithm,
@@ -847,11 +898,13 @@ impl Present<'_> {
         };
         let mut hashers = checksum::hash_files(algorithm, jobs, &mut on_progress).await?;
         let resumed = hashers.split_off(self.complete.len());
+
         for (&id, hasher) in self.complete.iter().zip(hashers) {
             if Some(&hasher.finish()) != self.entries[id as usize].checksum() {
                 return Err(Error::ChecksumMismatch(path(id)));
             }
         }
+
         Ok(resumed)
     }
 }
@@ -867,6 +920,7 @@ async fn local_entries(paths: Vec<PathBuf>) -> io::Result<(Vec<PathBuf>, Vec<Loc
                 Ok(_) => Local::Other,
             })
             .collect();
+
         (paths, local)
     })
     .await
@@ -888,10 +942,12 @@ async fn verify(
         SenderMessage::Hashes { .. } => return Err(protocol("the hashes do not match the check")),
         other => return Err(other.unexpected()),
     };
+
     let ours = (checked.iter())
         .map(|file| (paths[file.id as usize].clone(), file.len))
         .collect();
     let ours = fingerprints(ours).await?;
+
     Ok(checked
         .iter()
         .zip(ours.iter().zip(&hashes))
@@ -948,6 +1004,7 @@ impl Incoming {
                 self.count_arrived(on_arrived);
                 return Ok(());
             }
+
             let n = tokio::select! {
                 read = timeout(IDLE_TIMEOUT, self.stream.read(&mut self.buf)) => {
                     read.map_err(|_| Error::Timeout(Timeout::SenderIdle))??
@@ -962,9 +1019,11 @@ impl Incoming {
                     _ => Error::Disconnected("the data stream ended early".into()),
                 });
             }
+
             self.decoder.push(&self.buf[..n]);
             self.count_arrived(on_arrived);
         }
+
         Ok(())
     }
 
@@ -992,6 +1051,7 @@ impl Incoming {
             if let Some(hasher) = hasher.as_deref_mut() {
                 hasher.update(bytes);
             }
+
             self.taken += n;
             len -= n as u64;
             self.written += n as u64;
@@ -1004,6 +1064,7 @@ impl Incoming {
                 self.acked_at = Instant::now();
             }
         }
+
         Ok(())
     }
 }

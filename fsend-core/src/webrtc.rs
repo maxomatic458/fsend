@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
+use fsend_proto::peer::limits::WINDOW;
+use fsend_proto::relay::IceServer;
 use rtc::peer_connection::configuration::setting_engine::SctpMaxMessageSize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc, watch};
@@ -22,9 +24,6 @@ use webrtc::peer_connection::{
 };
 use webrtc::runtime::TokioRuntime;
 
-use fsend_proto::peer::limits::WINDOW;
-use fsend_proto::relay::IceServer;
-
 use crate::transfer::{ByteStream, ConnectionKind, Transport};
 use crate::{Error, Timeout};
 
@@ -32,16 +31,19 @@ const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun:stun.l.google.com:19302",
     "stun:stun1.l.google.com:19302",
 ];
-
 const DEFAULT_BIND_ADDRS: [SocketAddr; 2] = [
     SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
     SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
 ];
+/// The offerer opens both, the answerer tells them apart by label.
+const CONTROL_LABEL: &str = "control";
+const DATA_LABEL: &str = "data";
+/// Room for more channels than the offerer opens.
+const PENDING_CHANNELS: usize = 4;
 /// Every peer takes it, and Chromium takes it fastest.
-const MAX_MESSAGE_BYTES: usize = 16384;
+const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 /// Browsers send larger messages faster.
 const MAX_INCOMING_MESSAGE_BYTES: u32 = 256 * 1024;
-
 const MAX_BUFFERED_BYTES: usize = 1024 * 1024;
 /// The window keeps a well-behaved peer below it.
 const MAX_QUEUED_BYTES: usize = 2 * WINDOW as usize;
@@ -148,6 +150,7 @@ impl DcStream {
         let mut link_rx = link.clone();
         tokio::spawn(async move {
             let label = poller.label().await.unwrap_or_default();
+
             loop {
                 let event = tokio::select! {
                     biased;
@@ -163,6 +166,7 @@ impl DcStream {
                             mark_closed(&link_tx, format!("{label} channel overrun by the peer"));
                             break;
                         }
+
                         if tx.send(Ok(msg.data.freeze())).is_err() {
                             return;
                         }
@@ -172,7 +176,7 @@ impl DcStream {
                         break;
                     }
                     Some(DataChannelEvent::OnError) => {
-                        tracing::warn!("webrtc {label} channel error")
+                        tracing::warn!("webrtc {label} channel error");
                     }
                     Some(_) => {}
                     None => {
@@ -181,6 +185,7 @@ impl DcStream {
                     }
                 }
             }
+
             let _ = tx.send(Err(lost(closed(&mut link_rx).await)));
         });
 
@@ -198,6 +203,7 @@ impl DcStream {
         if self.dc.ready_state().await == Ok(RTCDataChannelState::Open) {
             return Ok(());
         }
+
         tokio::select! {
             biased;
             _ = self.opened.notified() => Ok(()),
@@ -216,6 +222,7 @@ impl AsyncRead for DcStream {
         std::task::ready!(Pin::new(&mut self.reader).poll_read(cx, buf))?;
         let read = buf.filled().len() - before;
         self.queued.fetch_sub(read, Ordering::Relaxed);
+
         Poll::Ready(Ok(()))
     }
 }
@@ -239,6 +246,7 @@ impl AsyncWrite for DcStream {
                 sent = dc.send(data) => sent.map_err(io::Error::other),
             }
         }));
+
         Poll::Ready(Ok(n))
     }
 
@@ -248,6 +256,7 @@ impl AsyncWrite for DcStream {
             self.inflight = None;
             result?;
         }
+
         Poll::Ready(Ok(()))
     }
 
@@ -328,6 +337,7 @@ impl WebRtcTransfer {
             settings =
                 settings.with_ice_timeouts(Some(disconnected), Some(failed), Some(keep_alive));
         }
+
         let settings = settings.build();
 
         let stun = RTCIceServer {
@@ -393,8 +403,9 @@ impl WebRtcTransfer {
             .await
             .is_err()
         {
-            tracing::warn!("ice gathering did not finish in time; going with what there is");
+            tracing::warn!("ice gathering did not finish in time, going with what there is");
         }
+
         pc.local_description()
             .await
             .map(|d| d.sdp)
@@ -404,14 +415,15 @@ impl WebRtcTransfer {
     pub async fn create_offerer_with(config: &WebRtcConfig) -> Result<(Self, String), Error> {
         let mut this = Self::new(config, None, None).await?;
 
-        let control = this.pc.create_data_channel("control", None).await?;
-        let data = this.pc.create_data_channel("data", None).await?;
+        let control = this.pc.create_data_channel(CONTROL_LABEL, None).await?;
+        let data = this.pc.create_data_channel(DATA_LABEL, None).await?;
         this.control = Some(this.attach(control));
         this.data = Some(this.attach(data));
 
         let offer = this.pc.create_offer(None).await?;
         this.pc.set_local_description(offer).await?;
         let sdp = Self::local_sdp(&this.pc, &this.gathered).await?;
+
         Ok((this, sdp))
     }
 
@@ -425,7 +437,7 @@ impl WebRtcTransfer {
         offer_sdp: &str,
         config: &WebRtcConfig,
     ) -> Result<(Self, String), Error> {
-        let (dc_tx, dc_rx) = mpsc::channel::<Arc<dyn DataChannel>>(4);
+        let (dc_tx, dc_rx) = mpsc::channel::<Arc<dyn DataChannel>>(PENDING_CHANNELS);
         let this = Self::new(config, Some(dc_rx), Some(dc_tx)).await?;
 
         let offer = RTCSessionDescription::offer(offer_sdp.to_string())?;
@@ -433,6 +445,7 @@ impl WebRtcTransfer {
         let answer = this.pc.create_answer(None).await?;
         this.pc.set_local_description(answer).await?;
         let sdp = Self::local_sdp(&this.pc, &this.gathered).await?;
+
         Ok((this, sdp))
     }
 
@@ -456,18 +469,21 @@ impl WebRtcTransfer {
 
         if let Some(mut pending) = self.pending.take() {
             let (mut control, mut data) = (None, None);
+
             while control.is_none() || data.is_none() {
                 let dc = tokio::select! {
                     biased;
                     dc = pending.recv() => dc.ok_or(Error::Internal("data channels never arrived"))?,
                     reason = closed(&mut self.link) => return Err(Error::Disconnected(reason)),
                 };
+
                 match dc.label().await.as_deref() {
-                    Ok("control") if control.is_none() => control = Some(dc),
-                    Ok("data") if data.is_none() => data = Some(dc),
+                    Ok(CONTROL_LABEL) if control.is_none() => control = Some(dc),
+                    Ok(DATA_LABEL) if data.is_none() => data = Some(dc),
                     _ => return Err(Error::Protocol("an unexpected data channel".into())),
                 }
             }
+
             self.control = control.map(|dc| self.attach(dc));
             self.data = data.map(|dc| self.attach(dc));
         }
@@ -479,6 +495,7 @@ impl WebRtcTransfer {
                 .wait_open()
                 .await?;
         }
+
         Ok(())
     }
 }
@@ -490,6 +507,7 @@ impl Transport for WebRtcTransfer {
             return ConnectionKind::Unknown;
         };
         let ice = sctp.transport().ice_transport();
+
         match ice.get_selected_candidate_pair().await {
             Ok(Some(pair))
                 if [pair.local(), pair.remote()]

@@ -1,9 +1,6 @@
 import { createSignal, Index } from "solid-js";
-import { codeOf } from "../lib/links";
+import { codeOf, isFullCode } from "../lib/links";
 import { CODE_LENGTH, SERVED_CODE_LENGTH } from "../lib/proto";
-
-const isComplete = (code: string) =>
-    code.length === CODE_LENGTH || code.length === SERVED_CODE_LENGTH;
 
 /**
  * Boxes for a one-time code, which turn into boxes for a served code once
@@ -25,7 +22,7 @@ export function CodeInput(props: {
     const set = (code: string, inputType: string) => {
         props.onInput(code);
         const typed = inputType === "insertText" || inputType.startsWith("delete");
-        if (code.length === SERVED_CODE_LENGTH || (!typed && isComplete(code))) {
+        if (code.length === SERVED_CODE_LENGTH || (!typed && isFullCode(code))) {
             props.onComplete?.();
         }
     };
@@ -47,7 +44,7 @@ export function CodeInput(props: {
                     set(code, (e as InputEvent).inputType ?? "");
                 }}
                 onKeyDown={(e) => {
-                    if (e.key === "Enter" && isComplete(props.value)) props.onComplete?.();
+                    if (e.key === "Enter" && isFullCode(props.value)) props.onComplete?.();
                 }}
                 onFocus={() => setFocused(true)}
                 onBlur={() => setFocused(false)}

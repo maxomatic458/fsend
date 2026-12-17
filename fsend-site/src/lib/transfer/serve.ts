@@ -17,36 +17,37 @@ import { OfferRejected, attachSenderSession, type Link } from "../transport/sess
 import type { SelectedEntry } from "../types";
 import { createEncoders, type Encoders } from "./codec";
 import type { TransferEvent } from "./events";
-import { PeerCancelled, messageOf, unref } from "./peer";
+import { PeerCancelled, unref } from "./peer";
+import { MS_PER_SEC, messageOf } from "../format";
 import { FileUnreadable, prepareSending, sendOver, type Sending } from "./send";
 
 /** How a receiver's transfer ended: with everything, without, or by a side's choice. */
 export type Outcome = "done" | "failed" | "stopped";
 
 export type ServeEvent =
-    /// Reading the files for their checksums, before serving.
+    /** Reading the files for their checksums, before serving. */
     | { type: "hashing"; done: number; total: number }
     | { type: "serving"; code: string; key: string; expiresInSecs: number }
-    /// The relay was lost. Running transfers go on while serving starts again.
+    /** The relay was lost. Running transfers go on while serving starts again. */
     | { type: "reconnecting" }
     | { type: "reconnected" }
-    /// A receiver was turned away.
+    /** A receiver was turned away. */
     | { type: "declined" }
     | { type: "joined" }
-    /// `bytes` more file bytes went to some receiver.
+    /** `bytes` more file bytes went to some receiver. */
     | { type: "progress"; bytes: number }
     | { type: "finished"; outcome: Outcome }
-    /// The time is up, and the transfers running then are done.
+    /** The time is up, and the transfers running then are done. */
     | { type: "ended" }
     | { type: "error"; message: string };
 
 export type ServeListener = (event: ServeEvent) => void;
 
 export interface ServeOptions {
-    /// Receivers taken at once, pairing or receiving.
+    /** Receivers taken at once, pairing or receiving. */
     maxReceivers: number;
     checksums?: Algorithm;
-    /// Of an earlier serve, to serve under its code again.
+    /** Of an earlier serve, to serve under its code again. */
     key?: string;
 }
 
@@ -63,6 +64,7 @@ export async function runServe(
     // A core is left to the page.
     const cores = navigator.hardwareConcurrency ?? 2;
     const encoders = createEncoders(Math.max(1, Math.min(MAX_ENCODERS, cores - 1)));
+
     try {
         await loadProto();
         let served: ServedCode;
@@ -71,6 +73,7 @@ export async function runServe(
         } catch (err) {
             throw new Error(`Invalid key: ${messageOf(err)}`);
         }
+
         const sending = await prepareSending(
             selected,
             (event) => event.type === "hashing" && emit(event),
@@ -106,20 +109,23 @@ async function serve(
     let timer: ReturnType<typeof setTimeout> | undefined;
     const transfers = new Set<Promise<void>>();
     let failure: unknown;
+
     try {
         relay = await Relay.connect(ending.signal);
         const expiresInSecs = await relay.serve(code, owner);
         // Reconnecting does not start the time over.
-        timer = unref(setTimeout(stop, expiresInSecs * 1000));
+        timer = unref(setTimeout(stop, expiresInSecs * MS_PER_SEC));
         emit({ type: "serving", code, key, expiresInSecs });
 
         const wrongCodes = new WrongCodes();
+
         while (!ending.signal.aborted) {
             if (!relay) {
                 relay = await reconnect(code, owner, ending.signal);
                 if (relay) emit({ type: "reconnected" });
                 continue;
             }
+
             let id;
             try {
                 id = await Promise.race([relay.incoming(), ended]);
@@ -132,22 +138,26 @@ async function serve(
                 emit({ type: "reconnecting" });
                 continue;
             }
+
             if (id === undefined) break;
             if (transfers.size >= maxReceivers || !wrongCodes.allow()) {
                 relay.decline(id);
                 emit({ type: "declined" });
                 continue;
             }
+
             emit({ type: "joined" });
             const transfer = serveOne(code, id, sending, encoders, emit, abort).then((error) => {
                 transfers.delete(transfer);
                 if (error instanceof PairingFailure && error.code === "wrong_code") {
                     wrongCodes.count();
                 }
+
                 if (error instanceof FileUnreadable) {
                     failure ??= error;
                     stop();
                 }
+
                 emit({ type: "finished", outcome: outcomeOf(error, abort) });
             });
             transfers.add(transfer);
@@ -159,6 +169,7 @@ async function serve(
         relay?.close();
         abort.removeEventListener("abort", stop);
     }
+
     await Promise.all(transfers);
     if (failure !== undefined) throw failure;
     if (!abort.aborted) emit({ type: "ended" });
@@ -173,6 +184,7 @@ async function reconnect(
     for (let retry = FIRST_RETRY_MS; ; retry = Math.min(retry * 2, LAST_RETRY_MS)) {
         await pause(retry, ending);
         if (ending.aborted) return undefined;
+
         let relay;
         try {
             relay = await Relay.connect(ending);
@@ -217,6 +229,7 @@ async function serveOne(
     const own = new AbortController();
     const forward = () => own.abort();
     abort.addEventListener("abort", forward, { once: true });
+
     let link: Link | undefined;
     try {
         const hooks = { onOffered: () => {}, onAccepted: () => {} };
@@ -225,6 +238,7 @@ async function serveOne(
             if (event.type === "progress") emit({ type: "progress", bytes: event.bytes });
         };
         await sendOver(link, sending, encoders, progress, own.signal, DECIDE_TIMEOUT_MS);
+
         return undefined;
     } catch (err) {
         return err;
@@ -239,6 +253,7 @@ function outcomeOf(error: unknown, abort: AbortSignal): Outcome {
     if (abort.aborted || error instanceof OfferRejected || error instanceof PeerCancelled) {
         return "stopped";
     }
+
     return "failed";
 }
 
@@ -249,7 +264,7 @@ class WrongCodes {
 
     private refill(): void {
         const now = performance.now();
-        const refilled = ((now - this.refilled) / 1000) * WRONG_CODES_PER_SEC;
+        const refilled = ((now - this.refilled) / MS_PER_SEC) * WRONG_CODES_PER_SEC;
         this.allowance = Math.min(WRONG_CODES, this.allowance + refilled);
         this.refilled = now;
     }
@@ -257,6 +272,7 @@ class WrongCodes {
     /** Whether another receiver may try. */
     allow(): boolean {
         this.refill();
+
         return this.allowance >= 1;
     }
 

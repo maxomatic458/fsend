@@ -1,27 +1,34 @@
 import { createSignal, For, Show, type JSX } from "solid-js";
 import qrcode from "qrcode-generator";
 import { CODE_LENGTH, codeLink } from "../lib/proto";
+import { TextButton } from "./Button";
 import { CopyButton } from "./CopyButton";
+import { Field } from "./Field";
 
-/// Symbols a served code is shown in groups of.
+/** Symbols a served code is shown in groups of. */
 const GROUP = 4;
+/** Picks the smallest QR version that fits. */
+const QR_AUTO_VERSION = 0;
+const QR_ERROR_CORRECTION = "M";
+const QR_CELL_PX = 4;
+const QR_MARGIN_CELLS = 2;
 
 /** A code to hand on: the code, its link with a copy button, and a QR code on request. */
 export function CodeCard(props: { code: string; caption: string; aside?: JSX.Element }) {
     const [showQr, setShowQr] = createSignal(false);
 
-    // Built from the current origin so a link copied while running locally
-    // points at the local server rather than production.
+    // The current origin, so a link copied from a local build points at it.
     const shareUrl = () => codeLink(window.location.origin, props.code);
     const served = () => props.code.length > CODE_LENGTH;
     // Spaced apart by the layout, so the copied text has no spaces.
     const groups = () => props.code.match(new RegExp(`.{1,${GROUP}}`, "g")) ?? [];
 
     const qrSvg = () => {
-        const qr = qrcode(0, "M");
+        const qr = qrcode(QR_AUTO_VERSION, QR_ERROR_CORRECTION);
         qr.addData(shareUrl());
         qr.make();
-        return qr.createSvgTag({ cellSize: 4, margin: 2 });
+
+        return qr.createSvgTag({ cellSize: QR_CELL_PX, margin: QR_MARGIN_CELLS });
     };
 
     return (
@@ -42,21 +49,17 @@ export function CodeCard(props: { code: string; caption: string; aside?: JSX.Ele
                 </Show>
             </div>
 
-            <div class="flex gap-2.5">
-                <div class="flex-1 min-w-0 flex items-center px-4 py-3 border border-line rounded-lg bg-surface-2 font-mono text-[13.5px] text-ink-muted overflow-hidden text-ellipsis whitespace-nowrap">
-                    {shareUrl()}
-                </div>
-                <CopyButton text={shareUrl()} label="Copy Link" />
-            </div>
+            <Field
+                class="font-mono text-[13.5px] text-ink-muted"
+                action={<CopyButton text={shareUrl()} label="Copy Link" />}
+            >
+                {shareUrl()}
+            </Field>
 
             <div class="flex items-center justify-between text-[13.5px] text-ink-faint px-0.5">
-                <button
-                    onClick={() => setShowQr(!showQr())}
-                    class="border-b border-line pb-0.5 hover:text-ink-muted transition-colors cursor-pointer"
-                    aria-expanded={showQr()}
-                >
+                <TextButton onClick={() => setShowQr(!showQr())} expanded={showQr()}>
                     {showQr() ? "Hide QR Code" : "Show QR Code"}
-                </button>
+                </TextButton>
                 {props.aside}
             </div>
 

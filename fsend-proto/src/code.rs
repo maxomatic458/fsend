@@ -20,6 +20,12 @@ pub const SERVED_CODE_LEN: usize = SERVED_NAMEPLATE_LEN + SERVED_PASSWORD_LEN;
 pub const SERVE_KEY_LEN: usize = 25;
 /// Bytes of each value derived from a [`ServeKey`].
 const DERIVED_LEN: usize = 32;
+/// Random bytes drawn at a time for [`random_symbols`].
+const RANDOM_BATCH: usize = 32;
+/// The largest multiple of the alphabet's size a byte holds: bytes from here up are dropped.
+const UNBIASED_BYTES: usize = 256 / ALPHABET.len() * ALPHABET.len();
+/// Where a share link leads, followed by `#` and the code.
+const RECEIVE_PATH: &str = "/receive";
 /// Keep the values derived from a key apart.
 const OWNER_LABEL: &str = "fsend owner";
 const PASSWORD_LABEL: &str = "fsend password";
@@ -131,7 +137,7 @@ impl Code {
 
     /// The share link, e.g. `https://fsend.sh/receive#K7Q29XMV4P`.
     pub fn link(&self, site: &str) -> String {
-        format!("{}/receive#{self}", site.trim_end_matches('/'))
+        format!("{}{RECEIVE_PATH}#{self}", site.trim_end_matches('/'))
     }
 }
 
@@ -199,6 +205,7 @@ impl ServeKey {
         Hkdf::<Sha256>::new(None, self.0.as_bytes())
             .expand(label.as_bytes(), &mut out)
             .expect("HKDF-SHA256 gives this many bytes");
+
         out
     }
 }
@@ -245,6 +252,7 @@ impl Owner {
             .chain_update(NAMEPLATE_LABEL)
             .chain_update(self.0)
             .finalize();
+
         Nameplate(symbols(hash.as_slice(), SERVED_NAMEPLATE_LEN))
     }
 }
@@ -259,12 +267,7 @@ impl FromStr for Owner {
     type Err = InvalidOwner;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let digest = input.parse::<Digest>().map_err(|_| InvalidOwner)?;
-        digest
-            .as_bytes()
-            .try_into()
-            .map(Self)
-            .map_err(|_| InvalidOwner)
+        Digest::parse_exact(input).map(Self).ok_or(InvalidOwner)
     }
 }
 
@@ -296,10 +299,13 @@ fn upper_symbols(input: &str) -> Result<String, char> {
 
 /// `len` symbols read off the start of `bytes` as a number. For up to 16
 /// symbols, each is uniform to within 2^-45.
+///
+/// # PANICS: if `bytes` is shorter than a `u128`.
 fn symbols(bytes: &[u8], len: usize) -> String {
-    let start = bytes[..size_of::<u128>()].try_into();
-    let mut n = u128::from_be_bytes(start.expect("enough bytes for a u128"));
+    let start = bytes.first_chunk().expect("enough bytes for a u128");
+    let mut n = u128::from_be_bytes(*start);
     let base = ALPHABET.len() as u128;
+
     (0..len)
         .map(|_| {
             let symbol = ALPHABET[(n % base) as usize] as char;
@@ -310,20 +316,24 @@ fn symbols(bytes: &[u8], len: usize) -> String {
 }
 
 /// `len` symbols from the operating system's CSPRNG.
+///
+/// # PANICS: if the system random number generator is unavailable.
 fn random_symbols(len: usize) -> String {
-    // Bytes from 252 up are dropped so that `% 36` stays uniform.
     let mut out = String::with_capacity(len);
-    let mut bytes = [0u8; 32];
+    let mut bytes = [0u8; RANDOM_BATCH];
+
     while out.len() < len {
         getrandom::fill(&mut bytes).expect("the system random number generator is unavailable");
         out.extend(
             bytes
                 .iter()
-                .filter(|&&b| b < 252)
-                .map(|&b| ALPHABET[usize::from(b % 36)] as char)
+                .map(|&b| usize::from(b))
+                .filter(|&b| b < UNBIASED_BYTES)
+                .map(|b| ALPHABET[b % ALPHABET.len()] as char)
                 .take(len - out.len()),
         );
     }
+
     out
 }
 
@@ -348,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_anything_else() {
+    fn rejects_other_lengths_and_characters() {
         assert_eq!(parse(""), Err(CodeError::Empty));
         assert_eq!(parse("K7Q29XMV4"), Err(CodeError::WrongLength(9)));
         assert_eq!(parse("K7Q29XMV4PP"), Err(CodeError::WrongLength(11)));
@@ -356,7 +366,10 @@ mod tests {
         assert_eq!(parse("K7Q29XMV4PK7Q29X"), Err(CodeError::WrongLength(16)));
         assert_eq!(parse(" K7Q29XMV4P"), Err(CodeError::InvalidChar(' ')));
         assert_eq!(parse("K7Q2-9XMV4P"), Err(CodeError::InvalidChar('-')));
-        assert_eq!(parse("K7Q29XMV4é"), Err(CodeError::InvalidChar('é')));
+        assert_eq!(
+            parse("K7Q29XMV4\u{e9}"),
+            Err(CodeError::InvalidChar('\u{e9}'))
+        );
         assert_eq!(parse("K7Q2#9XMV4P"), Err(CodeError::InvalidChar('#')));
         assert_eq!(
             parse("https://fsend.sh/receive#K7Q29XMV4P"),
@@ -420,10 +433,7 @@ mod tests {
 
     #[test]
     fn random_symbols_come_from_the_alphabet() {
-        let symbols = random_symbols(64);
-        assert_eq!(symbols.len(), 64);
-        assert!(symbols.bytes().all(|b| ALPHABET.contains(&b)));
-        assert!(is_canonical(&symbols, 64));
+        assert!(is_canonical(&random_symbols(64), 64));
     }
 
     #[test]

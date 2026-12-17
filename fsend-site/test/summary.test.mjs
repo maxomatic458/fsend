@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 
 import { sleep } from "./harness/index.mjs";
 
-const { summarize, createProgressTracker, createRoot } = await import("./.build/app.mjs");
+const { summarize, createProgressTracker, createRoot, SAMPLE_MS } =
+    await import("./.build/app.mjs");
 
 describe("finished transfer summary", () => {
     test("the mean rate covers the whole transfer", () => {
@@ -70,22 +71,21 @@ describe("finished transfer summary", () => {
             const tracker = createProgressTracker();
             const entries = [{ name: "a.bin", sizeBytes: 4000, skipBytes: 0, isDir: false }];
 
-            // A cancelled or failed attempt never calls complete(), so its clock is
-            // still running when the retry starts.
+            // A cancelled or failed attempt never calls complete(), so its clock still runs.
             tracker.initialize(entries);
             tracker.recordBytes(0, 1000);
             tracker.initialize(entries);
+            tracker.recordBytes(0, 2000);
 
             tracker.complete();
-            const frozen = { ...tracker.progress };
+            const { speedBytesPerSec, etaSecs } = tracker.progress;
 
-            await sleep(700); // longer than the 500ms sampling interval
-            assert.equal(
-                tracker.progress.speedBytesPerSec,
-                frozen.speedBytesPerSec,
+            await sleep(2 * SAMPLE_MS);
+            assert.deepEqual(
+                [tracker.progress.speedBytesPerSec, tracker.progress.etaSecs],
+                [speedBytesPerSec, etaSecs],
                 "an orphaned interval from the first attempt must not keep writing",
             );
-            assert.equal(tracker.progress.etaSecs, frozen.etaSecs);
 
             tracker.cleanup();
             dispose();

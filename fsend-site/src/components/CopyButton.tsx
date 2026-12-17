@@ -2,11 +2,9 @@ import { FiCheck, FiCopy } from "solid-icons/fi";
 import { Button } from "./Button";
 import { createCopy } from "../primitives/createCopy";
 
-/** How long a button says "Copied!". */
-const COPIED_MS = 2000;
-
 export function CopyButton(props: { text: string; label: string }) {
-    const { copied, copy } = createCopy(COPIED_MS);
+    const { copied, copy } = createCopy();
+
     return (
         <Button tone="accent" onClick={() => copy(props.text)} class="whitespace-nowrap">
             <span class="flex items-center gap-2">

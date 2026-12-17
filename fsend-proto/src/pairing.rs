@@ -1,3 +1,5 @@
+use std::net::SocketAddr;
+
 use aes_gcm::{
     Aes256Gcm,
     aead::{Aead, Key, KeyInit, Nonce},
@@ -7,8 +9,6 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use thiserror::Error;
-
-use std::net::SocketAddr;
 
 use crate::code::Code;
 use crate::peer::{Offer, frame, limits};
@@ -35,7 +35,7 @@ pub enum ConnectionInfo {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Sealed {
-    /// Each side's first sealed message; opening it proves both used the same code.
+    /// Each side's first sealed message. Opening it proves both used the same code.
     Confirm {
         app: String,
     },
@@ -112,8 +112,16 @@ impl Signal {
 
 /// Bytes of a sealed message in one relay frame, after the kind byte.
 const PART_BYTES: usize = MAX_FRAME_BYTES - 1;
+const TAG_BYTES: usize = 16;
 /// The largest sealed message: the largest plaintext, and its tag.
-const MAX_SEALED_BYTES: usize = limits::MAX_FRAME_BYTES + 16;
+const MAX_SEALED_BYTES: usize = limits::MAX_FRAME_BYTES + TAG_BYTES;
+const KEY_BYTES: usize = 32;
+const NONCE_BYTES: usize = 12;
+/// Binds the SPAKE2 exchange to the nameplate.
+const IDENTITY_PREFIX: &str = "fsend:";
+/// Keep the two directions' keys apart.
+const TO_RECEIVER_LABEL: &str = "fsend sender to receiver";
+const TO_SENDER_LABEL: &str = "fsend receiver to sender";
 
 /// SPAKE2 keyed by the code's password, bound to its nameplate.
 pub struct Pake(Spake2<Ed25519Group>);
@@ -123,7 +131,7 @@ impl Pake {
     pub fn start(code: &Code) -> (Self, Vec<u8>) {
         let (pake, message) = Spake2::start_symmetric(
             &Password::new(code.password().as_bytes()),
-            &Identity::new(format!("fsend:{}", code.nameplate()).as_bytes()),
+            &Identity::new(format!("{IDENTITY_PREFIX}{}", code.nameplate()).as_bytes()),
         );
         (Self(pake), message)
     }
@@ -137,7 +145,7 @@ impl Pake {
     }
 }
 
-/// Per-direction keys and counter nonces; takes and returns whole relay frames.
+/// Per-direction keys and counter nonces. Takes and returns whole relay frames.
 pub struct Channel {
     seal: Direction,
     open: Direction,
@@ -151,18 +159,21 @@ struct Direction {
 
 impl Direction {
     fn new(hkdf: &Hkdf<Sha256>, info: &str) -> Self {
-        let mut key = [0; 32];
+        let mut key = [0; KEY_BYTES];
         hkdf.expand(info.as_bytes(), &mut key)
             .expect("32 bytes is a valid HKDF-SHA256 length");
+
         Self {
             cipher: Aes256Gcm::new(&Key::<Aes256Gcm>::from(key)),
             counter: 0,
         }
     }
 
+    /// The counter, big-endian in the last bytes.
     fn nonce(&self) -> Nonce<Aes256Gcm> {
-        let mut nonce = [0; 12];
-        nonce[4..].copy_from_slice(&self.counter.to_be_bytes());
+        let mut nonce = [0; NONCE_BYTES];
+        nonce[NONCE_BYTES - size_of::<u64>()..].copy_from_slice(&self.counter.to_be_bytes());
+
         Nonce::<Aes256Gcm>::from(nonce)
     }
 }
@@ -170,12 +181,13 @@ impl Direction {
 impl Channel {
     fn new(shared_key: &[u8], role: Role) -> Self {
         let hkdf = Hkdf::<Sha256>::new(None, shared_key);
-        let to_receiver = Direction::new(&hkdf, "fsend sender to receiver");
-        let to_sender = Direction::new(&hkdf, "fsend receiver to sender");
+        let to_receiver = Direction::new(&hkdf, TO_RECEIVER_LABEL);
+        let to_sender = Direction::new(&hkdf, TO_SENDER_LABEL);
         let (seal, open) = match role {
             Role::Sender => (to_receiver, to_sender),
             Role::Receiver => (to_sender, to_receiver),
         };
+
         Self {
             seal,
             open,
@@ -190,6 +202,8 @@ impl Channel {
     }
 
     /// Like [`Channel::seal`], for an already encoded message.
+    ///
+    /// # PANICS: if `plaintext` is over AES-GCM's limit of 64 GiB.
     pub fn seal_plaintext(&mut self, plaintext: &[u8]) -> Vec<Vec<u8>> {
         let ciphertext = self
             .seal
@@ -199,6 +213,7 @@ impl Channel {
         self.seal.counter += 1;
         let mut parts: Vec<_> = ciphertext.chunks(PART_BYTES).collect();
         let last = parts.pop().expect("a ciphertext holds at least its tag");
+
         parts
             .into_iter()
             .map(|part| Signal::Part(part.to_vec()).encode())
@@ -206,7 +221,7 @@ impl Channel {
             .collect()
     }
 
-    /// The message once its last part is in; failing on the confirm means the codes differ.
+    /// The message once its last part is in. Failing on the confirm means the codes differ.
     pub fn open(&mut self, frame: &[u8]) -> Result<Option<Sealed>, PairingError> {
         let (last, part) = match Signal::decode(frame) {
             Some(Signal::Sealed(part)) => (true, part),
@@ -216,10 +231,12 @@ impl Channel {
         if self.parts.len() + part.len() > MAX_SEALED_BYTES {
             return Err(PairingError::TooLarge);
         }
+
         self.parts.extend_from_slice(&part);
         if !last {
             return Ok(None);
         }
+
         let ciphertext = std::mem::take(&mut self.parts);
         let plaintext = self
             .open
@@ -230,6 +247,7 @@ impl Channel {
                 _ => PairingError::Tampered,
             })?;
         self.open.counter += 1;
+
         frame::decode_body(&plaintext)
             .map(Some)
             .map_err(|_| PairingError::Malformed)
@@ -241,6 +259,7 @@ mod tests {
     use super::*;
     use crate::peer::Node;
     use crate::peer::checksum::{Algorithm, Digest};
+    use crate::testing::noise;
 
     fn channels(receiver_code: &str) -> Result<(Channel, Channel), PairingError> {
         let (sender, sender_msg) = Pake::start(&"K7Q29XMV4P".parse().unwrap());
@@ -266,20 +285,19 @@ mod tests {
     }
 
     /// An offer of `files` files with checksums, which do not compress.
-    fn offer(files: u32) -> Sealed {
+    fn offer(files: usize) -> Sealed {
+        let len = Algorithm::Sha256.digest_len();
+        let digests = noise(files * len);
+
         Sealed::Offer(Offer {
             checksums: Some(Algorithm::Sha256),
-            entries: (0..files)
-                .map(|i| {
-                    let mut digest = [0; 32];
-                    for (j, byte) in digest.iter_mut().enumerate() {
-                        *byte = (i.wrapping_mul(2_654_435_761) >> (j % 24)) as u8 ^ j as u8;
-                    }
-                    Node::File {
-                        name: format!("file-{i}.bin"),
-                        size: i as u64,
-                        checksum: Some(Digest::from(&digest[..])),
-                    }
+            entries: digests
+                .chunks(len)
+                .enumerate()
+                .map(|(i, digest)| Node::File {
+                    name: format!("file-{i}.bin"),
+                    size: i as u64,
+                    checksum: Some(Digest::from(digest)),
                 })
                 .collect(),
         })
@@ -322,17 +340,16 @@ mod tests {
         let (mut sender, mut receiver) = channels("K7Q29XMV4P").unwrap();
         let first = sealed(&mut sender, &confirm());
         let second = sealed(&mut sender, &connection());
-        assert_ne!(
-            first,
-            sealed(&mut sender, &confirm()),
-            "every message gets a fresh nonce"
-        );
+        let third = sealed(&mut sender, &confirm());
+        assert_ne!(first, third, "every message gets a fresh nonce");
+        // The same plaintext under the same counter as `first`.
+        let echo = sealed(&mut receiver, &confirm());
+        assert_ne!(first, echo, "the directions use different keys");
+
         assert_eq!(receiver.open(&first), Ok(Some(confirm())));
         assert_eq!(receiver.open(&second), Ok(Some(connection())));
-        // The directions use different keys.
-        let echo = sealed(&mut receiver, &confirm());
+        assert_eq!(receiver.open(&third), Ok(Some(confirm())));
         assert_eq!(sender.open(&echo), Ok(Some(confirm())));
-        assert_eq!(receiver.open(&echo), Err(PairingError::Tampered));
     }
 
     #[test]
@@ -423,16 +440,12 @@ mod tests {
         let mut sender = Channel::new(&[7; 32], Role::Sender);
         let mut receiver = Channel::new(&[7; 32], Role::Receiver);
         let frame = sealed(&mut sender, &confirm());
-        assert_eq!(hex(&frame), GOLDEN);
+        assert_eq!(Digest::from(&frame[..]).to_string(), GOLDEN);
         assert_eq!(receiver.open(&frame), Ok(Some(confirm())));
     }
 
-    /// A sealed frame under HKDF-SHA256(key [7; 32], "fsend sender to receiver"), nonce 0.
+    /// A sealed frame under HKDF-SHA256(key [7, ...], "fsend sender to receiver"), nonce 0.
     const GOLDEN: &str = "01223bf943c0907aa1f73fc463b5135699d6278a991cc386ac9b6d05d688f2479d10d120efe1eb19d30ab77c6916";
-
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
 
     #[test]
     fn unknown_sealed_types_are_malformed() {

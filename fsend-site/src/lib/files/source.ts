@@ -1,26 +1,28 @@
-import type { SelectedEntry } from "../types";
+import type { RelativeFile, SelectedEntry } from "../types";
 import { hasFileSystemAccess } from "./storage";
+import { PATH_SEPARATOR, joinPath } from "./tree";
 
-/// Choose files to send
+/** Files to send, as the user picks them. */
 export async function pickFiles(): Promise<SelectedEntry[]> {
     if (hasFileSystemAccess()) {
         const handles = await window.showOpenFilePicker({ multiple: true });
-        return handles.map((handle) => ({
-            kind: "file" as const,
-            name: handle.name,
-            handle,
-        }));
+
+        return handles.map((handle) => ({ kind: "file", name: handle.name, handle }));
     }
+
     return pickViaInput({ multiple: true });
 }
 
-/// Choose a folder to send; undefined if none was chosen.
+/** A folder to send, or undefined if none was chosen. */
 export async function pickDirectory(): Promise<SelectedEntry | undefined> {
     if (hasFileSystemAccess()) {
         const handle = await window.showDirectoryPicker();
+
         return { kind: "directory", name: handle.name, handle };
     }
+
     const [picked] = await pickViaInput({ directory: true });
+
     return picked;
 }
 
@@ -47,23 +49,25 @@ function pickViaInput(opts: { multiple?: boolean; directory?: boolean }): Promis
                 return resolve(picked.map((file) => ({ kind: "file", name: file.name, file })));
             }
 
-            const root = picked[0].webkitRelativePath.split("/")[0];
+            // Each path starts with the picked folder.
+            const parts = (file: File) => file.webkitRelativePath.split(PATH_SEPARATOR);
             resolve([
                 {
                     kind: "directory",
-                    name: root,
+                    name: parts(picked[0])[0],
                     files: picked.map((file) => ({
-                        relativePath: file.webkitRelativePath.split("/").slice(1).join("/"),
+                        relativePath: joinPath(parts(file).slice(1)),
                         file,
                     })),
                 },
             ]);
         };
+
         input.click();
     });
 }
 
-/// Drag and drop
+/** What was dropped. */
 export async function handleDrop(dataTransfer: DataTransfer): Promise<SelectedEntry[]> {
     const entries: SelectedEntry[] = [];
     // Items can only be read during the drop event, so all are read before awaiting any.
@@ -87,6 +91,7 @@ export async function handleDrop(dataTransfer: DataTransfer): Promise<SelectedEn
                       },
             );
         }
+
         return entries;
     }
 
@@ -103,6 +108,7 @@ export async function handleDrop(dataTransfer: DataTransfer): Promise<SelectedEn
             });
         }
     }
+
     return entries;
 }
 
@@ -110,21 +116,18 @@ function fileFromEntry(entry: FileSystemFileEntry): Promise<File> {
     return new Promise((resolve, reject) => entry.file(resolve, reject));
 }
 
-async function readDirectory(
-    dir: FileSystemDirectoryEntry,
-    prefix = "",
-): Promise<{ relativePath: string; file: File }[]> {
+async function readDirectory(dir: FileSystemDirectoryEntry, prefix = ""): Promise<RelativeFile[]> {
     const reader = dir.createReader();
-    const results: { relativePath: string; file: File }[] = [];
+    const results: RelativeFile[] = [];
 
     const readBatch = (): Promise<FileSystemEntry[]> =>
         new Promise((resolve, reject) => reader.readEntries(resolve, reject));
 
-    // readEntries returns at most a page at a time; keep going until it's empty.
+    // readEntries returns at most a page at a time, so it is called until it returns none.
     let batch = await readBatch();
     while (batch.length > 0) {
         for (const entry of batch) {
-            const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+            const path = prefix ? joinPath([prefix, entry.name]) : entry.name;
             if (entry.isFile) {
                 results.push({
                     relativePath: path,
@@ -136,5 +139,6 @@ async function readDirectory(
         }
         batch = await readBatch();
     }
+
     return results;
 }

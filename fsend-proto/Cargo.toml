@@ -17,13 +17,13 @@ clap = ["dep:clap"]
 [dependencies]
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
 clap = { workspace = true, optional = true }
-getrandom = "0.4.3"
+getrandom = "0.4.4"
 hkdf = "0.13.0"
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 spake2 = "0.4.0"
 thiserror.workspace = true
 ts-rs = { workspace = true, optional = true, features = ["no-serde-warnings"] }
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
-zstd = { version = "0.14.4", default-features = false }
+zstd = { version = "0.14.5", default-features = false }

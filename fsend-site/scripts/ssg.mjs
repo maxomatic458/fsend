@@ -4,11 +4,13 @@ import { pathToFileURL } from "node:url";
 
 const DIST = "dist";
 const SSR_OUT = ".ssg";
-const ROUTES = ["/", "/send", "/receive", "/download"];
+const KIB = 1024;
 
-const { renderRoute } = await import(
+const { renderRoute, PATHS } = await import(
     pathToFileURL(join(process.cwd(), SSR_OUT, "entry-server.js")).href
 );
+/** Of the longest path, to line up the log. */
+const PATH_WIDTH = Math.max(...PATHS.map((path) => path.length));
 
 // Each route supplies its own title/description/canonical, so drop the
 // placeholders from the shell, or every page ships two of each.
@@ -34,7 +36,7 @@ const share = (template, fields) =>
         template,
     );
 
-for (const url of ROUTES) {
+for (const url of PATHS) {
     const { html, head } = renderRoute(url);
     const title = /<title[^>]*>([\s\S]*?)<\/title>/.exec(head)?.[1];
     const description = attr(head, /<meta[^>]*name="description"[^>]*>/, "content");
@@ -58,7 +60,7 @@ for (const url of ROUTES) {
     await mkdir(dirname(file), { recursive: true });
     await writeFile(file, out);
 
-    console.log(`  prerendered ${url.padEnd(9)} ${(out.length / 1024).toFixed(1)} kB`);
+    console.log(`  prerendered ${url.padEnd(PATH_WIDTH)} ${(out.length / KIB).toFixed(1)} kB`);
 }
 
 await rm(SSR_OUT, { recursive: true, force: true });

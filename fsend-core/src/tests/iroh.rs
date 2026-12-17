@@ -21,6 +21,7 @@ fn loopback_info(endpoint: &Endpoint) -> ConnectionInfo {
             SocketAddr::new(ip, bound.port())
         })
         .collect();
+
     ConnectionInfo::Iroh {
         node_id: endpoint.id().to_string(),
         addrs,
@@ -36,6 +37,7 @@ async fn connected_pair() -> (IrohTransfer, IrohTransfer) {
         IrohTransfer::accept(sender, &receiver_info),
         IrohTransfer::connect(receiver, &info)
     );
+
     (sender.unwrap(), receiver.unwrap())
 }
 
@@ -43,6 +45,7 @@ fn pair() -> Pin<Box<dyn Future<Output = Peers> + Send>> {
     Box::pin(async {
         let (sender, receiver) = connected_pair().await;
         let (sender_conn, receiver_conn) = (sender.conn.clone(), receiver.conn.clone());
+
         Peers {
             sender: Box::new(sender),
             receiver: Box::new(receiver),
@@ -56,7 +59,7 @@ fn pair() -> Pin<Box<dyn Future<Output = Peers> + Send>> {
     })
 }
 
-// The transfer suite runs in full over memory; these depend on the transport.
+// The transfer suite runs in full over memory. These depend on the transport.
 transport_suite!(
     sends_a_file_larger_than_the_buffers,
     sends_a_directory_tree,

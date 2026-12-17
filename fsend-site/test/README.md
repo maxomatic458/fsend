@@ -4,8 +4,8 @@
 >
 > TODO: properly review and rewrite tests.
 
-Runs the real `runSend` / `runReceive` against an in-process fake browser. No headless browser, no network, no relay server;
-the whole suite finishes in about two seconds.
+Runs the real `runSend` / `runReceive` / `runServe` and the page primitives against an in-process
+fake browser. No headless browser, no network, no relay server.
 
 ```bash
 bun run test                     # or: node test/run.mjs
@@ -16,67 +16,54 @@ node test/run.mjs --test-name-pattern=resume
 ## How it works
 
 `test/run.mjs` builds the protocol wasm (`scripts/build-wasm.mjs`), bundles
-`test/entry.ts` (a barrel over `src/lib`) into plain ESM with esbuild, then runs
+`test/entry.ts` (a barrel over `src/`) into plain ESM with esbuild, then runs
 Node's built-in test runner. The harness loads the wasm from disk. Bundling rather than
 mocking means the code under test is the code that ships, with no reimplementation
 to drift out of sync.
 
-`test/harness/` provides the five browser APIs the transfer code touches:
+`test/harness/` provides the browser APIs the transfer code touches. `resetBrowserEnv()`
+after each test also puts back every knob a test turned (`ice.outcome`, `sctpLimits`,
+`storageLimit`, `reopening`, the relay's serve time and TURN servers).
 
-| Module          | Stands in for                         | Notes                                                                                                                                                                                                                                                       |
-| --------------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `webrtc.mjs`    | `RTCPeerConnection`, `RTCDataChannel` | Loopback pair. Messages are copied and delivered asynchronously in order; `bufferedAmount` rises and falls so backpressure is real. Exposes `simulateAbruptDisconnect()`: the peer vanishes with no graceful close, which a browser will not do on command. |
-| `relay.mjs`     | `WebSocket` + fsend-server            | Speaks relay protocol 2: create, join, paired (with the receiver's stats token), and verbatim forwarding of binary signal frames. Pairing runs in the app's real wasm.                                                                                      |
-| `fs-access.mjs` | File System Access API                | In-memory directories and files. Writables commit as they go, so an abandoned one leaves partial data behind, which is what resume reads. `snapshot()` flattens a tree to `{ path: bytes }`.                                                                |
-| `dom.mjs`       | Object URLs, anchor download          | Captures what would have been downloaded and the stats beacons; `unzip` in `index.mjs` reads the zips back.                                                                                                                                                 |
-| `worker.mjs`    | `Worker` (the codec worker)           | Runs the real codec in-process. Messages cross by structured clone, so buffers handed to the worker are emptied on the page's side, as in a browser.                                                                                                        |
+| Module          | Stands in for                         | Notes                                                                                                                                                                                                                                     |
+| --------------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `webrtc.mjs`    | `RTCPeerConnection`, `RTCDataChannel` | Loopback pair. Messages are copied and delivered asynchronously in order, `bufferedAmount` rises and falls so backpressure is real. `ice.outcome` makes ICE fail, stall or need TURN. `simulateAbruptDisconnect()` makes the peer vanish. |
+| `relay.mjs`     | `WebSocket` + fsend-server            | Speaks relay protocol 2: one-time codes (create, join, paired with the receiver's stats token), served codes (serve, incoming, attach, decline), TURN servers and verbatim forwarding of binary signal frames.                            |
+| `fs-access.mjs` | File System Access API                | In-memory directories and files. Writables commit only on close, as in a browser. `snapshot()` flattens a tree to `{ path: bytes }`.                                                                                                      |
+| `dom.mjs`       | Object URLs, anchor download          | Captures what would have been downloaded and the stats beacons, `unzip` in `zip.mjs` reads the zips back.                                                                                                                                 |
+| `worker.mjs`    | `Worker` (the codec worker)           | Runs the real codec in-process. Messages cross by structured clone, so buffers handed to the worker are emptied on the page's side, as in a browser.                                                                                      |
 
 ## Coverage
 
-- **Complete transfers (native FS):** single file, several files with a nested
-  folder, picker-handle sources, a file past `MAX_BUFFERED_BYTES` (backpressure), an
-  empty file, an empty folder, progress per entry; a selection that breaks the
-  offer rules is refused before pairing.
-- **The offer:** it arrives through the relay before the peers connect, sorted
-  by name at every level; declining it connects nothing; one larger than a
-  relay frame arrives whole.
-- **Complete transfers (fallback):** single-file direct download, folder as a
-  zip, multiple loose files as a zip. Same `runReceive`, driven by a download
-  sink instead of a disk sink.
-- **Interrupted:** receiver's tab disappears mid-send, the same with a send
-  buffer that never fills (which isolates the per-chunk disconnect check),
-  sender's tab disappears mid-receive, offer rejected, a cancelled receive
-  reaches the sender as a cancel, sender aborted.
-- **Resume:** a cut-off download continues and ends byte-perfect, sending only
-  the remainder; complete files are skipped; resuming with nothing on disk
-  transfers everything.
-- **Checksums:** they come with every file and match SHA-256; a file changed
-  on the way fails the receiver, which the sender only sees leave; what is
-  already on disk is checked before resuming; a complete file that differs
-  fails before anything is accepted; all of it also works without a worker.
-- **Stats:** a receiver reports the bytes it got and over which connection
-  with its token, also after a cancel, and nothing when nothing arrived.
-- **Peer protocol building blocks:** the wasm frame codec round-trips messages
-  split anywhere, compresses large ones, encodes and decodes only the messages
-  of the given side and rejects unknown or malformed messages and frames; the
-  offer rules and ids, the accept, per-file progress and SHA-256 match the CLI. The rules
-  themselves are tested in `fsend-proto`, hostile peers in the CLI transport
-  suites.
-- **Protocol errors:** a sender that gets a sender-only, unknown or malformed
-  message fails with a protocol error, and the receiver learns why.
-- **Relay:** unknown and malformed codes surface errors, a wrong password fails
-  on both sides, a share link works as the code.
-- **`watchDisconnect` unit tests:** graceful close, `failed` on either
-  transport, a blip that recovers, a blip that does not, and `stop()`.
+- **Complete transfers:** many small files into a folder, a zip and a slow sink,
+  picker-handle sources, a lone empty file, an empty folder, progress per entry,
+  a selection that breaks the offer rules. Downloads and zips without File System
+  Access, browser storage (OPFS) including quota prompts, held-in-memory fallback
+  and storage that runs out.
+- **The offer:** it arrives before the peers connect, sorted by name, declining it
+  connects nothing, one larger than a relay frame arrives whole.
+- **Interrupted:** ICE that fails or is cancelled, either tab disappearing (also with a
+  send buffer that never fills), cancels on either side.
+- **Resume:** a cut-off download sends only the rest, complete files are skipped,
+  differing files are skipped or replaced, entries of another kind are kept.
+- **Checksums, compression and the window:** checksums match SHA-256 and catch changed
+  files, also without a worker, compressible data crosses in fewer bytes, data messages
+  follow the peer's SCTP limit, malformed blocks and a sender past the window fail.
+- **Serving:** many receivers, keys and takeover, receiver limits, wrong-code throttling,
+  stopping, relay loss, expiry, checksums, the send page, the shared encoders.
+- **Relay, stats, TURN and links:** code errors, a wrong password, stats beacons, TURN
+  servers from the relay, share links on an open receive page.
+- **Units:** the wasm frame and block codecs and offer helpers, `watchDisconnect`,
+  selection sizing, the progress summary, formatting and zips.
 
 ## Adding a scenario
 
 `makeEntries(spec, mode)` builds the sender's input from a plain object:
 `Uint8Array` values are files, nested objects are folders. `mode: "file"` gives
-plain `File` entries (drag-and-drop or `<input>`); `mode: "handle"` gives File
+plain `File` entries (drag-and-drop or `<input>`), `mode: "handle"` gives File
 System Access handles (the Chromium picker path). `expectedSnapshot(spec)`
 produces the matching `{ path: bytes }` to assert against
-`dirHandle.snapshot()`.
+`dirHandle.snapshot()` with `assertFiles`.
 
 Use `bytes(n, seed)` for payloads. It is deterministic, so a failure
 reproduces exactly.

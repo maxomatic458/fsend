@@ -5,9 +5,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use fsend_proto::code::Code;
 use fsend_proto::pairing::ConnectionInfo;
-use fsend_proto::peer::Entry;
-use fsend_proto::peer::Offer;
 use fsend_proto::peer::resume::{Conflict, ConflictPolicy};
+use fsend_proto::peer::{Entry, Offer};
 use fsend_proto::relay::Transport as Kind;
 use fsend_proto::stats::{self, Platform, Report, Route};
 use tokio_util::sync::CancellationToken;
@@ -15,7 +14,7 @@ use url::Url;
 
 use crate::Error;
 use crate::iroh::IrohTransfer;
-use crate::relay::{self, Answer, Relay, endpoint};
+use crate::relay::{self, Answer, Relay, endpoint, other_transport};
 use crate::transfer::{self, ConnectionKind, Event, Outgoing, Transport, cancellable};
 use crate::webrtc::{WebRtcConfig, WebRtcTransfer};
 
@@ -56,6 +55,7 @@ impl Client {
             on_event(Event::Code(code))
         });
         let relay = cancellable(&cancel, Box::pin(pairing)).await?;
+
         send_over(relay, outgoing, compress, None, on_event, cancel).await
     }
 
@@ -73,9 +73,12 @@ impl Client {
                 relay.reject(None).await?;
                 return Err(Error::Declined);
             }
+
             let transport = connect_as_receiver(&mut relay).await?;
+
             Ok((transport, offer, relay.transport, relay.stats_token))
         };
+
         let (mut transport, offer, kind, stats_token) =
             cancellable(&cancel, Box::pin(connecting)).await?;
         let route = settle(transport.as_mut(), &mut |event| handler.event(event)).await;
@@ -95,22 +98,31 @@ impl Client {
             })
             .await;
         }
+
         result
     }
 
-    /// Tells the server how many bytes arrived and how, and nothing else; failures are ignored.
+    /// Tells the server how many bytes arrived and how, and nothing else. Failures are ignored.
     async fn report(&self, report: Report) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        use_ring();
         let sent = reqwest::Client::new()
             .post(endpoint(&self.server_url, stats::PATH))
             .json(&report)
             .timeout(REPORT_TIMEOUT)
             .send()
             .await;
+
         if let Err(error) = sent {
             tracing::debug!("the stats report failed: {error}");
         }
     }
+}
+
+/// Makes ring the TLS provider, as for iroh. Deprecated for lacking post-quantum key
+/// exchange, which aws-lc-rs has, but that needs a C toolchain on every release target.
+#[allow(deprecated)]
+pub(crate) fn use_ring() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// Connects over `relay` once the receiver accepts, then sends.
@@ -128,9 +140,9 @@ pub(crate) async fn send_over(
     let mut transport = cancellable(&cancel, connecting).await?;
     drop(relay);
     settle(transport.as_mut(), on_event).await;
-    let transport = transport.as_mut();
+
     transfer::send_files(
-        transport,
+        transport.as_mut(),
         outgoing,
         compress,
         decide_within,
@@ -171,6 +183,7 @@ async fn settle(
     tokio::time::sleep(SETTLE).await;
     let kind = transport.connection_kind().await;
     on_event(Event::Connected(kind));
+
     kind
 }
 
@@ -195,6 +208,7 @@ async fn connect_as_sender(relay: &mut Relay) -> Result<Box<dyn Transport>, Erro
             let (endpoint, info) = once_accepted(relay, local).await?;
             relay.send_connection(info).await?;
             let peer = relay.connection().await?;
+
             Ok(Box::new(IrohTransfer::accept(endpoint, &peer).await?))
         }
         Kind::Webrtc => {
@@ -206,18 +220,20 @@ async fn connect_as_sender(relay: &mut Relay) -> Result<Box<dyn Transport>, Erro
                 .await?;
             webrtc.set_answer(&peer_sdp(relay).await?).await?;
             webrtc.wait_connected().await?;
+
             Ok(Box::new(webrtc))
         }
     }
 }
 
-/// Runs `prepare` while the receiver decides; none of it is sent before it accepts.
+/// Runs `prepare` while the receiver decides. None of it is sent before it accepts.
 async fn once_accepted<T>(
     relay: &mut Relay,
     prepare: impl Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
     let mut prepare = std::pin::pin!(prepare);
     let mut prepared = None;
+
     let answer = loop {
         tokio::select! {
             answer = relay.answer() => break answer?,
@@ -227,6 +243,7 @@ async fn once_accepted<T>(
     if let Answer::Rejected(reason) = answer {
         return Err(Error::PeerDeclined(reason));
     }
+
     match prepared {
         Some(ready) => Ok(ready),
         None => prepare.await,
@@ -235,6 +252,7 @@ async fn once_accepted<T>(
 
 async fn connect_as_receiver(relay: &mut Relay) -> Result<Box<dyn Transport>, Error> {
     relay.accept().await?;
+
     match relay.transport {
         Kind::Iroh => {
             let endpoint = IrohTransfer::create_endpoint().await?;
@@ -244,6 +262,7 @@ async fn connect_as_receiver(relay: &mut Relay) -> Result<Box<dyn Transport>, Er
                 relay.connection()
             )?;
             relay.send_connection(info).await?;
+
             Ok(Box::new(IrohTransfer::connect(endpoint, &peer).await?))
         }
         Kind::Webrtc => {
@@ -254,6 +273,7 @@ async fn connect_as_receiver(relay: &mut Relay) -> Result<Box<dyn Transport>, Er
                 .send_connection(ConnectionInfo::WebRtc { sdp })
                 .await?;
             webrtc.wait_connected().await?;
+
             Ok(Box::new(webrtc))
         }
     }
@@ -270,32 +290,24 @@ fn webrtc_config(relay: &Relay) -> WebRtcConfig {
 async fn peer_sdp(relay: &mut Relay) -> Result<String, Error> {
     match relay.connection().await? {
         ConnectionInfo::WebRtc { sdp } => Ok(sdp),
-        _ => Err(Error::Protocol(
-            "connection info for another transport".into(),
-        )),
+        _ => Err(other_transport()),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePool};
     use tokio::sync::oneshot;
 
     use super::*;
     use crate::build_offer;
-    use sqlx::sqlite::{SqliteConnectOptions, SqlitePool};
-
     use crate::transfer::test_support::{
-        APP, sample_tree, snapshot, start_server, start_server_with,
+        TRANSFER_TIMEOUT, UNKNOWN_CODE, client, sample_tree, snapshot, start_server,
+        start_server_with,
     };
 
-    fn client(server_url: Url) -> Client {
-        Client {
-            server_url,
-            app: APP.into(),
-            platform: Platform::Cli,
-            telemetry: true,
-        }
-    }
+    /// Small enough to hold many, or to await on a small stack.
+    const MAX_FUTURE_BYTES: usize = 16 * 1024;
 
     /// Consecutive progress events count once.
     fn record(events: &mut Vec<&'static str>, event: Event<'_>) {
@@ -307,6 +319,7 @@ mod tests {
             Event::Started(_) => "started",
             Event::Progress { .. } => "progress",
         };
+
         if events.last() != Some(&name) {
             events.push(name);
         }
@@ -346,7 +359,7 @@ mod tests {
     }
 
     /// Sends `outgoing` with `client` to a receiver that answers with
-    /// `accept`; returns both results, the sender's events and the receiver's handler.
+    /// `accept`. Returns both results, the sender's events and the receiver's handler.
     async fn run_on(client: Client, outgoing: &Outgoing, out: &Path, accept: bool) -> Run {
         let (code_tx, code_rx) = oneshot::channel();
         let mut code_tx = Some(code_tx);
@@ -367,11 +380,11 @@ mod tests {
             let code = code_rx.await.unwrap();
             (client.receive(&code, out, &mut handler, CancellationToken::new())).await
         };
-        let (send, receive) = tokio::time::timeout(Duration::from_secs(120), async {
-            tokio::join!(send, receive)
-        })
-        .await
-        .expect("the transfer hung");
+        let (send, receive) =
+            tokio::time::timeout(TRANSFER_TIMEOUT, async { tokio::join!(send, receive) })
+                .await
+                .expect("the transfer hung");
+
         (send, receive, sent, handler)
     }
 
@@ -423,6 +436,7 @@ mod tests {
             .fetch_all(&db)
             .await
             .unwrap();
+
         (rows, size)
     }
 
@@ -474,23 +488,22 @@ mod tests {
         assert!(matches!(result, Ok(Err(Error::Cancelled))), "{result:?}");
     }
 
-    /// Small enough to hold many, or to await on a small stack.
     #[test]
     fn transfers_are_small_futures() {
         let client = client("http://localhost".parse().unwrap());
         let outgoing = Outgoing::default();
         let mut on_event = |_: Event<'_>| {};
         let send = client.send(&outgoing, true, &mut on_event, CancellationToken::new());
-        assert!(std::mem::size_of_val(&send) < 16 * 1024);
+        assert!(std::mem::size_of_val(&send) < MAX_FUTURE_BYTES);
         let mut handler = Handler {
             accept: true,
             offered: None,
             events: vec![],
         };
-        let code = "ZZZZ000000".parse().unwrap();
+        let code = UNKNOWN_CODE.parse().unwrap();
         let cancel = CancellationToken::new();
         let receive = client.receive(&code, Path::new("out"), &mut handler, cancel);
-        assert!(std::mem::size_of_val(&receive) < 16 * 1024);
+        assert!(std::mem::size_of_val(&receive) < MAX_FUTURE_BYTES);
     }
 
     /// A GUI runs each transfer on a task of its own.
@@ -502,7 +515,7 @@ mod tests {
             let _ = client.send(&outgoing, true, &mut |_| {}, cancel).await;
         }
         async fn receive(client: Client, mut handler: Box<dyn ReceiveHandler>) {
-            let code = "ZZZZ000000".parse().unwrap();
+            let code = UNKNOWN_CODE.parse().unwrap();
             let out = Path::new("out");
             let cancel = CancellationToken::new();
             let _ = client.receive(&code, out, handler.as_mut(), cancel).await;

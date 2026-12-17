@@ -19,7 +19,7 @@ export function hasFileSystemAccess(): boolean {
     );
 }
 
-/** Whether OPFS can be written to from the page; it may still be refused, as in private windows. */
+/** Whether OPFS can be written to from the page. It may still be refused, as in private windows. */
 function hasBrowserStorage(): boolean {
     return (
         typeof navigator !== "undefined" &&
@@ -40,6 +40,7 @@ export function folderKind(): FolderKind | null {
 export async function canStoreTransfers(): Promise<boolean> {
     const kind = folderKind();
     if (kind !== "browser") return kind === "picked";
+
     // Private windows may refuse browser storage, Firefox's always do.
     try {
         await navigator.storage.getDirectory();
@@ -53,6 +54,9 @@ export function chooseFolder(): Promise<FileSystemDirectoryHandle> {
     return window.showDirectoryPicker({ mode: "readwrite" });
 }
 
+/** What the storage needs of the browser's `StorageManager`. */
+type Manager = Pick<StorageManager, "estimate" | "persist">;
+
 const ROOT = "fsend";
 const INCOMING = "incoming";
 const LOCK = "fsend-browser-storage";
@@ -65,17 +69,18 @@ export class BrowserStorage {
     private constructor(
         private root: FileSystemDirectoryHandle,
         readonly incoming: FileSystemDirectoryHandle,
-        private manager: Pick<StorageManager, "estimate" | "persist">,
+        private manager: Manager,
     ) {}
 
     /** Opens it below `origin`, or returns null if the browser refuses. */
     static async open(
         origin?: FileSystemDirectoryHandle,
-        manager: Pick<StorageManager, "estimate" | "persist"> = navigator.storage,
+        manager: Manager = navigator.storage,
     ): Promise<BrowserStorage | null> {
         try {
             const top = origin ?? (await navigator.storage.getDirectory());
             const root = await top.getDirectoryHandle(ROOT, { create: true });
+
             return new BrowserStorage(
                 root,
                 await root.getDirectoryHandle(INCOMING, { create: true }),
@@ -86,14 +91,16 @@ export class BrowserStorage {
         }
     }
 
-    /** Runs `task` unless another tab is using the storage; returns whether it ran. */
+    /** Runs `task` unless another tab is using the storage. Returns whether it ran. */
     async exclusive(task: () => Promise<void>): Promise<boolean> {
         if (!navigator.locks) {
             await task();
             return true;
         }
+
         return navigator.locks.request(LOCK, { ifAvailable: true }, async (lock) => {
             if (!lock) return false;
+
             await task();
             return true;
         });
@@ -119,6 +126,7 @@ export class BrowserStorage {
     /** Free bytes, if the browser says. */
     async free(): Promise<number | undefined> {
         const { quota, usage } = await this.manager.estimate();
+
         return quota === undefined ? undefined : quota - (usage ?? 0);
     }
 
@@ -136,6 +144,7 @@ async function sizeOf(dir: FileSystemDirectoryHandle): Promise<number> {
                 ? (await (handle as FileSystemFileHandle).getFile()).size
                 : await sizeOf(handle as FileSystemDirectoryHandle);
     }
+
     return total;
 }
 
@@ -146,5 +155,6 @@ async function emptyDir(
 ): Promise<void> {
     const names = [];
     for await (const [name] of dir.entries()) if (drop(name)) names.push(name);
+
     for (const name of names) await dir.removeEntry(name, { recursive: true });
 }

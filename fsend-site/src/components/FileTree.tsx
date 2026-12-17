@@ -1,13 +1,15 @@
-import { For, Show, createSignal, onCleanup } from "solid-js";
+import { For, Show, createSignal } from "solid-js";
 import { FiCheck, FiChevronRight, FiFile, FiFolder } from "solid-icons/fi";
 import { TbOutlineFingerprint } from "solid-icons/tb";
 import { formatBytes, plural } from "../lib/format";
 import { nodeSize } from "../lib/files/tree";
 import { ALGORITHM_NAMES, type Node, type Offer } from "../lib/proto";
+import { createCopy } from "../primitives/createCopy";
 
 /** Entries a folder shows at first, and adds per "Show More". */
 const PAGE = 100;
-const COPIED_MS = 1500;
+const ROW_PAD_PX = 4;
+const INDENT_PX = 22;
 
 /** What every row of a tree shares. */
 interface Tree {
@@ -20,7 +22,7 @@ interface Tree {
     algorithm?: string;
 }
 
-/** The offer to click through; folders open on request, a page of entries at a time. */
+/** The offer to click through, folders opening on request, a page of entries at a time. */
 export function FileTree(props: { offer: Offer; label: string }) {
     let element!: HTMLDivElement;
     const nodes = props.offer.entries;
@@ -45,6 +47,7 @@ export function FileTree(props: { offer: Offer; label: string }) {
         const at = row ? rows.indexOf(row) : -1;
         const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: rows.length - 1 }[event.key];
         if (to === undefined || !rows[to]) return;
+
         event.preventDefault();
         tree.focus(rows[to].dataset.key!);
     };
@@ -82,11 +85,12 @@ interface RowsProps {
 }
 
 /** Indentation of a row `depth` folders deep. */
-const indent = (depth: number, extra = 0) => ({ "padding-left": `${4 + depth * 22 + extra}px` });
+const indent = (depth: number) => ({ "padding-left": `${ROW_PAD_PX + depth * INDENT_PX}px` });
 
 function Rows(props: RowsProps) {
     const [shown, setShown] = createSignal(PAGE);
     const hidden = () => props.nodes.length - shown();
+
     return (
         <>
             <For each={props.nodes.slice(0, shown())}>
@@ -95,7 +99,7 @@ function Rows(props: RowsProps) {
             <Show when={hidden() > 0}>
                 <div
                     class="flex items-center justify-between gap-3 py-[11px] pr-1 border-b border-line font-mono text-xs text-ink-faint"
-                    style={indent(props.path.length, 22)}
+                    style={indent(props.path.length + 1)}
                 >
                     <span>... {plural(hidden(), "more entry", "more entries")}</span>
                     <button
@@ -112,14 +116,15 @@ function Rows(props: RowsProps) {
 }
 
 function Row(props: RowsProps & { node: Node; position: number }) {
-    const path = [...props.path, props.node.name];
-    const key = path.join("/");
-    const [expanded, setExpanded] = createSignal(props.open(props.node));
     const node = props.node;
+    const path = [...props.path, node.name];
+    const key = path.join("/");
+    const [expanded, setExpanded] = createSignal(props.open(node));
     let copy: (() => void) | undefined;
 
     const onKeyDown = (event: KeyboardEvent) => {
         if (event.target !== event.currentTarget) return;
+
         const open = node.kind === "dir" && expanded();
         if (event.key === "ArrowRight" && node.kind === "dir" && !open) setExpanded(true);
         else if (event.key === "ArrowLeft" && open) setExpanded(false);
@@ -129,7 +134,7 @@ function Row(props: RowsProps & { node: Node; position: number }) {
             if (node.kind === "dir") setExpanded(!open);
             else copy?.();
         } else return;
-        // Not handled here, ArrowRight on an open folder moves on to its first entry.
+
         event.preventDefault();
         event.stopPropagation();
     };
@@ -192,7 +197,7 @@ function Row(props: RowsProps & { node: Node; position: number }) {
     );
 }
 
-/** Copies a file's checksum; keyboard users press Enter on its row instead. */
+/** Copies a file's checksum. Keyboard users press Enter on its row instead. */
 function CopyChecksum(props: {
     name: string;
     checksum: string;
@@ -200,25 +205,19 @@ function CopyChecksum(props: {
     announce: (text: string) => void;
     ref: (copy: () => void) => void;
 }) {
-    const [copied, setCopied] = createSignal(false);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    onCleanup(() => clearTimeout(timer));
+    const { copied, copy } = createCopy();
 
-    const copy = async () => {
-        try {
-            await navigator.clipboard.writeText(props.checksum);
-        } catch {
-            props.announce("Could not copy the checksum");
-            return;
-        }
-        props.announce(`Copied the ${props.algorithm} of ${props.name}`);
-        setCopied(true);
-        clearTimeout(timer);
-        timer = setTimeout(() => setCopied(false), COPIED_MS);
+    const copyChecksum = async () => {
+        props.announce(
+            (await copy(props.checksum))
+                ? `Copied the ${props.algorithm} of ${props.name}`
+                : "Could not copy the checksum",
+        );
     };
-    props.ref(copy);
+    props.ref(copyChecksum);
 
     const label = `Copy the ${props.algorithm} of ${props.name}`;
+
     return (
         <button
             type="button"
@@ -227,7 +226,7 @@ function CopyChecksum(props: {
             aria-label={label}
             onClick={(event) => {
                 event.stopPropagation();
-                void copy();
+                void copyChecksum();
             }}
             class={`flex items-center justify-center w-[26px] h-[26px] shrink-0 cursor-pointer transition-colors ${
                 copied() ? "text-ok" : "text-ink-faint hover:text-ink-muted"

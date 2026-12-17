@@ -6,12 +6,12 @@ use fsend_proto::peer::FSEND_ALPN;
 use iroh::endpoint::{BindError, ConnectError, Connection, ConnectionError, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr, Watcher};
 
+use crate::relay::other_transport;
 use crate::transfer::{ByteStream, ConnectionKind, Transport};
 use crate::{Error, Timeout};
 
 /// For a home relay and a direct address.
 const ADDR_TIMEOUT: Duration = Duration::from_secs(15);
-
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
 const CLOSE_OK: u32 = 0;
@@ -83,6 +83,7 @@ impl IrohTransfer {
 
     fn connection_info_from_addr(addr: &EndpointAddr) -> ConnectionInfo {
         let (mut addrs, mut relays) = (Vec::new(), Vec::new());
+
         for a in &addr.addrs {
             match a {
                 TransportAddr::Ip(ip) => addrs.push(*ip),
@@ -90,6 +91,7 @@ impl IrohTransfer {
                 _ => {}
             }
         }
+
         ConnectionInfo::Iroh {
             node_id: addr.id.to_string(),
             addrs,
@@ -104,10 +106,9 @@ impl IrohTransfer {
             relays,
         } = info
         else {
-            return Err(Error::Protocol(
-                "connection info for another transport".into(),
-            ));
+            return Err(other_transport());
         };
+
         let id = (node_id.parse::<EndpointId>())
             .map_err(|e| Error::Protocol(format!("node id: {e}")))?;
         let relays = relays
@@ -120,6 +121,7 @@ impl IrohTransfer {
                 }
             });
         let addrs = addrs.iter().copied().map(TransportAddr::Ip).chain(relays);
+
         Ok(EndpointAddr::from_parts(id, addrs))
     }
 
@@ -136,6 +138,7 @@ impl IrohTransfer {
                     Ok(connecting) => connecting.await,
                     Err(err) => Err(err.into()),
                 };
+
                 match conn {
                     Ok(conn) if conn.remote_id() == expected => {
                         return Ok::<_, Error>(conn);
@@ -148,10 +151,12 @@ impl IrohTransfer {
                 }
             }
         };
+
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, accept)
             .await
             .map_err(|_| Error::Timeout(Timeout::Connect))??;
         tracing::info!("receiver connected");
+
         Ok(Self {
             conn,
             endpoint,
@@ -165,6 +170,7 @@ impl IrohTransfer {
             .await
             .map_err(|_| Error::Timeout(Timeout::Connect))??;
         tracing::info!("connected to sender");
+
         Ok(Self {
             conn,
             endpoint,
@@ -179,6 +185,7 @@ impl IrohTransfer {
         } else {
             self.conn.accept_bi().await?
         };
+
         Ok(Box::new(tokio::io::join(recv, send)))
     }
 }

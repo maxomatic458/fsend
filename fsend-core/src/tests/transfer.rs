@@ -123,6 +123,7 @@ fn pair() -> Pin<Box<dyn Future<Output = Peers> + Send>> {
             let aborted = aborted.clone();
             Box::new(move || aborted.cancel())
         };
+
         Peers {
             sender: Box::new(end(control, data, sender_done, receiver_closed)),
             receiver: Box::new(end(peer_control, peer_data, receiver_done, sender_closed)),
@@ -229,6 +230,7 @@ fn local_paths_stay_under_the_output_directory() {
         let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
         local_path(root, &names)
     };
+
     assert_eq!(path(&["d", "a.txt"]).unwrap(), root.join("d/a.txt"));
     for bad in [&[".."][..], &["d", "."], &["/etc"], &["a/b"], &[""]] {
         assert!(path(bad).is_err(), "{bad:?}");
@@ -281,6 +283,7 @@ async fn control_messages_round_trip_over_a_byte_stream() {
         }
     };
     let receive = async { [b.recv().await.unwrap(), b.recv().await.unwrap()] };
+
     let ((), got) = tokio::join!(send, receive);
     assert_eq!(got, messages);
 
@@ -303,6 +306,7 @@ async fn control_messages_round_trip_over_a_byte_stream() {
             "{frame:?}"
         );
     }
+
     let (c, d) = tokio::io::duplex(64);
     drop(c);
     assert!(matches!(
@@ -313,6 +317,7 @@ async fn control_messages_round_trip_over_a_byte_stream() {
 
 #[tokio::test]
 async fn a_receiver_that_does_not_decide_in_time_is_given_up_on() {
+    const DECIDE_WITHIN: Duration = Duration::from_millis(100);
     let Peers {
         mut sender,
         mut receiver,
@@ -326,7 +331,7 @@ async fn a_receiver_that_does_not_decide_in_time_is_given_up_on() {
         sender.as_mut(),
         &outgoing,
         true,
-        Some(Duration::from_millis(100)),
+        Some(DECIDE_WITHIN),
         &mut on_send,
         CancellationToken::new(),
     );
@@ -371,6 +376,7 @@ fn a_lost_peer_is_told_apart_from_other_io_errors() {
         let error: Error = io::Error::from(kind).into();
         assert!(matches!(error, Error::Disconnected(_)), "{error:?}");
     }
+
     let error: Error = io::Error::from(io::ErrorKind::StorageFull).into();
     assert!(matches!(error, Error::Io(_)), "{error:?}");
 }

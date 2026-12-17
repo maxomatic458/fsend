@@ -4,6 +4,7 @@ export const RELAY_VERSION = 2;
 export const CODE_LENGTH = 10;
 export const SERVED_CODE_LENGTH = 24;
 export const MAX_RECEIVERS = 64;
+export const SERVE_TIME_MS = 259200000;
 export const DECIDE_TIMEOUT_MS = 900000;
 export const WRONG_CODES = 10;
 export const WRONG_CODES_PER_SEC = 1;
@@ -79,7 +80,7 @@ entries: Array<Node>, };
 
 export type Node = { "kind": "file", name: string, size: number, 
 /**
- * Under the offer's algorithm; on every file if it has one.
+ * Under the offer's algorithm, on every file if it has one.
  */
 checksum?: Digest, } | { "kind": "dir", name: string, entries: Array<Node>, };
 
@@ -87,7 +88,7 @@ export type Algorithm = "sha256";
 
 export type Entry = { "kind": "file", path: Array<string>, size: number, 
 /**
- * Under the offer's algorithm; on every file if it has one.
+ * Under the offer's algorithm, on every file if it has one.
  */
 checksum?: Digest, } | { "kind": "dir", path: Array<string>, };
 
@@ -107,7 +108,7 @@ export type ConflictPolicy = "skip" | "replace";
 
 export type Conflict = { id: number, 
 /**
- * False when the local entry is of another kind; it, and all below it, are skipped.
+ * False when the local entry is of another kind. It, and all below it, are skipped.
  */
 replaceable: boolean, };
 

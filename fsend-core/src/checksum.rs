@@ -23,14 +23,10 @@ impl Outgoing {
         algorithm: Algorithm,
         on_progress: &mut (dyn FnMut(u64) + Send),
     ) -> Result<(), Error> {
-        let entries = self.offer.flatten();
-        let jobs = (entries.iter().zip(&self.sources))
-            .filter(|(entry, _)| !entry.is_dir())
-            .map(|(entry, source)| (source.clone(), entry.size()))
-            .collect();
-        let hashers = hash_files(algorithm, jobs, on_progress).await?;
+        let hashers = hash_files(algorithm, self.files(), on_progress).await?;
         let digests = hashers.into_iter().map(|hasher| hasher.finish());
         self.offer.set_checksums(algorithm, digests);
+
         self.encode()
     }
 }
@@ -58,10 +54,11 @@ pub(crate) async fn hash_files(
 ) -> io::Result<Vec<Hasher>> {
     let shared = Arc::new(Shared::default());
     let _stop = StopOnDrop(shared.clone());
-    let mut hashers: Vec<Option<Hasher>> = vec![None; jobs.len()];
+    let mut hashed = Vec::with_capacity(jobs.len());
     let mut jobs = jobs.into_iter().enumerate();
     let mut running = FuturesUnordered::new();
     let mut tick = tokio::time::interval(PROGRESS_INTERVAL);
+
     loop {
         while running.len() < HASHERS
             && let Some((index, (path, len))) = jobs.next()
@@ -71,22 +68,23 @@ pub(crate) async fn hash_files(
                 (index, hash_file(algorithm.hasher(), &path, len, &shared))
             }));
         }
+
         tokio::select! {
             next = running.next() => match next {
                 Some(joined) => {
-                    let (index, hashed) = joined.map_err(io::Error::other)?;
-                    hashers[index] = Some(hashed?);
+                    let (index, hasher) = joined.map_err(io::Error::other)?;
+                    hashed.push((index, hasher?));
                 }
                 None => break,
             },
             _ = tick.tick() => on_progress(shared.done.load(Ordering::Relaxed)),
         }
     }
+
     on_progress(shared.done.load(Ordering::Relaxed));
-    Ok(hashers
-        .into_iter()
-        .map(|hasher| hasher.expect("every job finished"))
-        .collect())
+    hashed.sort_unstable_by_key(|&(index, _)| index);
+
+    Ok(hashed.into_iter().map(|(_, hasher)| hasher).collect())
 }
 
 fn hash_file(mut hasher: Hasher, path: &Path, len: u64, shared: &Shared) -> io::Result<Hasher> {
@@ -94,9 +92,11 @@ fn hash_file(mut hasher: Hasher, path: &Path, len: u64, shared: &Shared) -> io::
     if len == 0 {
         return Ok(hasher);
     }
+
     let mut file = std::fs::File::open(path)?.take(len);
     let mut buf = vec![0; CHUNK_BYTES];
     let mut read = 0;
+
     while !shared.stop.load(Ordering::Relaxed) {
         let n = match file.read(&mut buf) {
             Ok(0) => break,
@@ -108,11 +108,13 @@ fn hash_file(mut hasher: Hasher, path: &Path, len: u64, shared: &Shared) -> io::
         read += n as u64;
         shared.done.fetch_add(n as u64, Ordering::Relaxed);
     }
+
     if read != len {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             format!("{} is shorter than {len} bytes", path.display()),
         ));
     }
+
     Ok(hasher)
 }

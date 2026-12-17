@@ -1,4 +1,5 @@
 import { RELAY_URL } from "../../config";
+import { messageOf } from "../format";
 import {
     Pake,
     RELAY_VERSION,
@@ -37,7 +38,7 @@ export class RelayFailure extends Error {
     }
 }
 
-/** A WebSocket to the relay; pair it first, then swap connection info. */
+/** A WebSocket to the relay. Pair it first, then swap connection info. */
 export class Relay {
     private frames: (string | Uint8Array)[] = [];
     private closed = false;
@@ -63,13 +64,14 @@ export class Relay {
         };
     }
 
-    /** Connects; aborting closes the connection, failing whatever waits on it. */
+    /** Connects. Aborting closes the connection, failing whatever waits on it. */
     static connect(abort: AbortSignal): Promise<Relay> {
         abort.throwIfAborted();
         const ws = new WebSocket(RELAY_URL);
         ws.binaryType = "arraybuffer";
         const close = () => ws.close();
         abort.addEventListener("abort", close, { once: true });
+
         return new Promise((resolve, reject) => {
             ws.onopen = () => {
                 const relay = new Relay(ws);
@@ -96,6 +98,7 @@ export class Relay {
         const { nameplate, expires_in } = await this.expect("created");
         const code = newCode(nameplate);
         if (!code) throw pairingError("the relay assigned an invalid nameplate");
+
         onCode(code, expires_in);
         await this.offer(code, plaintext);
     }
@@ -105,6 +108,7 @@ export class Relay {
         this.send({ type: "serve", version: RELAY_VERSION, transports: TRANSPORTS, owner });
         const { nameplate, expires_in } = await this.expect("serving");
         if (nameplate !== nameplateOf(code)) throw pairingError("the relay serves another code");
+
         return expires_in;
     }
 
@@ -131,7 +135,7 @@ export class Relay {
         this.sendFrames(this.paired().sealPlaintext(plaintext));
     }
 
-    /** Joins the session of `code`; returns the sender's offer, checked. */
+    /** Joins the session of `code`. Returns the sender's offer, checked. */
     async pairAsReceiver(code: string): Promise<Offer> {
         this.send({
             type: "join",
@@ -145,13 +149,14 @@ export class Relay {
         await this.handshake(code, Role.Receiver);
         const message = await this.sealed();
         if (message.type !== "offer") throw pairingError("expected an offer");
+
         const { type: _, ...offer } = message;
         try {
             validateOffer(offer);
         } catch (err) {
-            const reason = err instanceof Error ? err.message : String(err);
-            throw new Error(`The sender offered files that cannot be received: ${reason}`);
+            throw new Error(`The sender offered files that cannot be received: ${messageOf(err)}`);
         }
+
         return offer;
     }
 
@@ -172,6 +177,7 @@ export class Relay {
         if (message.type !== "accept" && message.type !== "reject") {
             throw pairingError("expected an answer to the offer");
         }
+
         return message;
     }
 
@@ -201,6 +207,7 @@ export class Relay {
         if (message.type !== "connection") {
             throw pairingError("expected connection details");
         }
+
         return message.info;
     }
 
@@ -210,6 +217,7 @@ export class Relay {
 
     private paired(): Channel {
         if (!this.channel) throw pairingError("not paired yet");
+
         return this.channel;
     }
 
@@ -238,6 +246,7 @@ export class Relay {
         if (frame instanceof Uint8Array || frame.type !== type) {
             throw pairingError(`expected ${type}`);
         }
+
         return frame as Extract<Reply, { type: T }>;
     }
 
@@ -246,10 +255,11 @@ export class Relay {
         if (!(frame instanceof Uint8Array)) {
             throw pairingError(`unexpected ${frame.type} message`);
         }
+
         return frame;
     }
 
-    /** The next signal or relay message; a relay error throws. */
+    /** The next signal or relay message. A relay error throws. */
     private async next(): Promise<Uint8Array | Reply> {
         for (;;) {
             const frame = this.frames.shift();
@@ -259,8 +269,10 @@ export class Relay {
                 await new Promise<void>((resolve) => (this.wake = resolve));
                 continue;
             }
+
             const message = parse(frame);
             if (message.type === "error") throw new RelayFailure(message.code);
+
             return message;
         }
     }

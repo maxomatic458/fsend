@@ -1,14 +1,15 @@
-import { createSignal, createEffect, onCleanup, Show } from "solid-js";
-import { Button } from "./Button";
+import { createSignal, createEffect, onCleanup } from "solid-js";
 import { CodeCard } from "./CodeCard";
+import { Panel, PanelFooter, Pulse } from "./Panel";
 
-/// When the countdown turns to a warning.
+/** When the countdown turns to a warning. */
 const WARN_SECS = 60;
+const TICK_MS = 1000;
 
 interface ShareCodeProps {
     code: string;
     expiresAtMs: number;
-    onCancel?: () => void;
+    onCancel: () => void;
 }
 
 export function ShareCode(props: ShareCodeProps) {
@@ -18,17 +19,18 @@ export function ShareCode(props: ShareCodeProps) {
         const update = () =>
             setSecondsLeft(Math.max(0, Math.floor((props.expiresAtMs - Date.now()) / 1000)));
         update();
-        const id = setInterval(update, 1000);
+        const id = setInterval(update, TICK_MS);
         onCleanup(() => clearInterval(id));
     });
 
     const expiry = () => {
         const s = secondsLeft();
+
         return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
     };
 
     return (
-        <div class="w-full max-w-[620px] mx-auto flex flex-col gap-4 pt-5">
+        <Panel>
             <CodeCard
                 code={props.code}
                 caption="Give this code to the receiver"
@@ -41,17 +43,9 @@ export function ShareCode(props: ShareCodeProps) {
                 }
             />
 
-            <div class="flex items-center justify-between gap-4 border-t border-line pt-4 mt-1.5">
-                <div class="flex items-center gap-2.5 text-sm text-ink-muted">
-                    <span class="w-2 h-2 rounded-full bg-accent animate-pulse" />
-                    Waiting for the receiver to connect
-                </div>
-                <Show when={props.onCancel}>
-                    <Button tone="ghost" size="sm" onClick={props.onCancel}>
-                        Cancel
-                    </Button>
-                </Show>
-            </div>
-        </div>
+            <PanelFooter action="Cancel" onAction={props.onCancel}>
+                <Pulse>Waiting for the receiver to connect</Pulse>
+            </PanelFooter>
+        </Panel>
     );
 }

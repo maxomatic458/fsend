@@ -9,13 +9,13 @@ use std::{
 use fsend_proto::relay::IceServer;
 use futures_util::{StreamExt, stream};
 use jiff::{Timestamp, ToSpan, tz::TimeZone};
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{info, warn};
 
-pub const TURN_API: &str = "https://rtc.live.cloudflare.com/v1";
-pub const GRAPHQL_API: &str = "https://api.cloudflare.com/client/v4/graphql";
+const TURN_API: &str = "https://rtc.live.cloudflare.com/v1";
+const GRAPHQL_API: &str = "https://api.cloudflare.com/client/v4/graphql";
 pub const GB: u64 = 1_000_000_000;
 /// Of the 1000 GB Cloudflare gives each month, the rest covers usage it reports late.
 pub const DEFAULT_BUDGET_GB: u64 = 900;
@@ -149,6 +149,7 @@ impl State {
             while times.front().is_some_and(|(at, _)| *at + DAY <= now) {
                 times.pop_front();
             }
+
             !times.is_empty()
         });
     }
@@ -162,18 +163,24 @@ impl State {
 }
 
 impl Turn {
+    /// Starts watching the usage.
+    /// # PANICS: if the HTTP client cannot be built.
     pub(crate) fn new(config: TurnConfig) -> Arc<Self> {
+        // Deprecated for lacking post-quantum key exchange, kept as for fsend-core.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
             .expect("the TLS setup is static");
+
         let turn = Arc::new(Self {
             config,
             http,
             state: Mutex::default(),
         });
         tokio::spawn(turn.clone().watch());
+
         turn
     }
 
@@ -186,6 +193,7 @@ impl Turn {
         let Some(id) = self.reserve(ips) else {
             return vec![];
         };
+
         match self.generate().await {
             Ok((servers, username)) => {
                 match self.state().live.get_mut(&id) {
@@ -193,6 +201,7 @@ impl Turn {
                     // Revoked as a whole while Cloudflare made it.
                     None => return vec![],
                 }
+
                 servers
             }
             Err(error) => {
@@ -213,6 +222,7 @@ impl Turn {
         {
             return None;
         }
+
         let live_since = now.checked_sub(config.credential_ttl);
         let full = ips.iter().any(|ip| {
             let Some(times) = state.issued.get(ip) else {
@@ -227,6 +237,7 @@ impl Turn {
         if full {
             return None;
         }
+
         let id = state.next_id;
         state.next_id += 1;
         let expires = now + config.credential_ttl;
@@ -237,6 +248,7 @@ impl Turn {
                 username: None,
             },
         );
+
         let mut seen = Vec::with_capacity(ips.len());
         for ip in ips {
             if !seen.contains(ip) {
@@ -244,6 +256,7 @@ impl Turn {
                 state.issued.entry(*ip).or_default().push_back((now, id));
             }
         }
+
         Some(id)
     }
 
@@ -254,23 +267,15 @@ impl Turn {
             "{}/turn/keys/{}/credentials/generate-ice-servers",
             config.turn_api, config.key_id
         );
-        let generated: Generated = self
-            .http
-            .post(url)
-            .bearer_auth(&config.key_token)
-            .json(&json!({ "ttl": config.credential_ttl.as_secs() }))
-            .send()
-            .await
-            .and_then(|response| response.error_for_status())
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())?;
+        let body = json!({ "ttl": config.credential_ttl.as_secs() });
+        let generated: Generated =
+            (self.post(&url, &config.key_token, &body).await).map_err(|e| e.to_string())?;
         let username = generated
             .ice_servers
             .iter()
             .find_map(|server| server.username.clone())
             .ok_or("credentials without a username")?;
+
         Ok((generated.ice_servers, username))
     }
 
@@ -280,6 +285,7 @@ impl Turn {
         let mut tick = tokio::time::interval(config.poll_interval);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut last: Option<(Instant, u64)> = None;
+
         loop {
             tick.tick().await;
             let used = match self.usage().await {
@@ -297,6 +303,7 @@ impl Turn {
                 let rate = used.saturating_sub(before) as f64 / secs;
                 rate * (config.poll_interval + ANALYTICS_DELAY + REVOKE_DELAY).as_secs_f64()
             });
+
             last = Some((now, used));
             info!(used, budget = config.budget_bytes, "TURN usage");
             if used as f64 + ahead >= config.budget_bytes as f64 {
@@ -314,26 +321,30 @@ impl Turn {
         #[derive(Deserialize)]
         struct Response {
             data: Option<Data>,
-            #[serde(default)]
-            errors: Option<Vec<serde_json::Value>>,
+            errors: Option<Vec<Value>>,
         }
+
         #[derive(Deserialize)]
         struct Data {
             viewer: Viewer,
         }
+
         #[derive(Deserialize)]
         struct Viewer {
             accounts: Vec<Account>,
         }
+
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Account {
             calls_turn_usage_adaptive_groups: Vec<Group>,
         }
+
         #[derive(Deserialize)]
         struct Group {
             sum: Sum,
         }
+
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Sum {
@@ -350,25 +361,18 @@ impl Turn {
             "query": USAGE_QUERY,
             "variables": { "account": config.account_id, "since": since.to_string() },
         });
-        let response: Response = self
-            .http
-            .post(&config.graphql_api)
-            .bearer_auth(&config.analytics_token)
-            .json(&body)
-            .send()
-            .await
-            .and_then(|response| response.error_for_status())
-            .map_err(|e| e.to_string())?
-            .json()
+        let response: Response = (self.post(&config.graphql_api, &config.analytics_token, &body))
             .await
             .map_err(|e| e.to_string())?;
         if let Some(errors) = response.errors.filter(|errors| !errors.is_empty()) {
-            return Err(serde_json::Value::from(errors).to_string());
+            return Err(Value::from(errors).to_string());
         }
+
         let account = response
             .data
             .and_then(|data| data.viewer.accounts.into_iter().next())
             .ok_or("no such account")?;
+
         Ok(account
             .calls_turn_usage_adaptive_groups
             .iter()
@@ -389,6 +393,7 @@ impl Turn {
         if usernames.is_empty() {
             return;
         }
+
         warn!(count = usernames.len(), "TURN budget reached, revoking");
         stream::iter(usernames)
             .for_each_concurrent(REVOKING, |username| async move {
@@ -411,6 +416,26 @@ impl Turn {
             .send()
             .await?
             .error_for_status()?;
+
         Ok(())
+    }
+
+    /// Posts `body` to `url` and reads the JSON answer.
+    async fn post<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        token: &str,
+        body: &Value,
+    ) -> reqwest::Result<T> {
+        (self
+            .http
+            .post(url)
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await?)
+            .error_for_status()?
+            .json()
+            .await
     }
 }

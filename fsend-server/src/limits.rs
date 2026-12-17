@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
 };
 
 use axum::http::{HeaderMap, HeaderName};
@@ -9,6 +10,8 @@ use tokio::time::Instant;
 
 /// Addresses tracked before those without a connection are forgotten.
 const MAX_TRACKED: usize = 100_000;
+/// The span of `sessions_per_minute`.
+const MINUTE: Duration = Duration::from_secs(60);
 
 /// What each address may use of the server at once and per minute.
 pub(crate) struct Limits {
@@ -20,7 +23,7 @@ pub(crate) struct Limits {
 /// What one address uses.
 struct Client {
     connections: usize,
-    /// Sessions it may still create or join; refills over a minute.
+    /// Sessions it may still create or join, refilled over a minute.
     allowance: f64,
     refilled: Instant,
 }
@@ -28,8 +31,8 @@ struct Client {
 impl Client {
     fn refill(&mut self, per_minute: u32) {
         let now = Instant::now();
-        let refilled =
-            now.duration_since(self.refilled).as_secs_f64() * f64::from(per_minute) / 60.0;
+        let elapsed = now.duration_since(self.refilled).as_secs_f64() / MINUTE.as_secs_f64();
+        let refilled = elapsed * f64::from(per_minute);
         self.allowance = (self.allowance + refilled).min(f64::from(per_minute));
         self.refilled = now;
     }
@@ -54,6 +57,7 @@ impl Drop for Connected {
         let Some(client) = clients.get_mut(&self.ip) else {
             return;
         };
+
         client.connections -= 1;
         client.refill(per_minute);
         if client.connections == 0 && client.allowance >= f64::from(per_minute) {
@@ -81,6 +85,7 @@ impl Limits {
         if clients.len() >= MAX_TRACKED {
             clients.retain(|_, client| client.connections > 0);
         }
+
         let client = clients.entry(ip).or_insert_with(|| Client {
             connections: 0,
             allowance: f64::from(self.sessions_per_minute),
@@ -89,6 +94,7 @@ impl Limits {
         if client.connections >= self.connections_per_ip {
             return None;
         }
+
         client.connections += 1;
         Some(Connected {
             limits: self.clone(),
@@ -106,12 +112,13 @@ impl Limits {
         if client.allowance < 1.0 {
             return false;
         }
+
         client.allowance -= 1.0;
         true
     }
 }
 
-/// The client's address.
+/// The client's address, from `header` if set and valid. IPv6 addresses count by their /64.
 pub(crate) fn client_ip(
     header: Option<&HeaderName>,
     headers: &HeaderMap,
@@ -120,6 +127,7 @@ pub(crate) fn client_ip(
     let ip = header
         .and_then(|name| headers.get(name)?.to_str().ok()?.trim().parse().ok())
         .unwrap_or(addr.ip());
+
     match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => IpAddr::V4(v4),

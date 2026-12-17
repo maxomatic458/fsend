@@ -5,13 +5,15 @@ use serde::{Deserialize, Serialize};
 use crate::code::{Nameplate, Owner};
 use crate::peer::limits;
 
-/// The protocol version; the relay pairs only clients that speak it.
+/// The protocol version. The relay pairs only clients that speak it.
 pub const VERSION: u32 = 2;
 pub const PATH: &str = "/relay";
 /// Largest frame a client sends, text or binary.
 pub const MAX_FRAME_BYTES: usize = 32 * 1024;
 /// Binary bytes a client may send in a session: the largest sealed offer, and room to spare.
 pub const MAX_SIGNAL_BYTES: usize = limits::MAX_FRAME_BYTES + 64 * 1024;
+/// How long the relay serves a code.
+pub const SERVE_TIME: Duration = Duration::from_secs(72 * 60 * 60);
 /// Receivers the relay pairs with a served code at once.
 pub const MAX_RECEIVERS: usize = 64;
 /// For a receiver of a served code to answer each question before the data.
@@ -34,7 +36,7 @@ pub enum Transport {
     Webrtc,
 }
 
-/// Control messages are text frames; signals after `paired` are binary frames.
+/// Control messages are text frames, signals after `paired` are binary frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case", tag = "type")]

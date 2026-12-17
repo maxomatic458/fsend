@@ -3,6 +3,7 @@ import { FiX } from "solid-icons/fi";
 import { formatBytes, plural } from "../lib/format";
 import type { SelectedItem } from "../primitives/createSendSession";
 import { EntryName } from "./EntryName";
+import { Totals } from "./Stats";
 
 interface FileListProps {
     items: SelectedItem[];
@@ -51,10 +52,10 @@ export function FileList(props: FileListProps) {
                         </div>
                     )}
                 </For>
-                <div class="flex items-center justify-between py-3 px-1 font-mono text-xs text-ink-faint">
-                    <span>{plural(props.items.length, "item", "items")}</span>
-                    <span>total {formatBytes(props.totalSizeBytes)}</span>
-                </div>
+                <Totals
+                    count={plural(props.items.length, "item", "items")}
+                    bytes={props.totalSizeBytes}
+                />
             </div>
         </Show>
     );

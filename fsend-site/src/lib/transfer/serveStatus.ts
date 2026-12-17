@@ -1,6 +1,8 @@
+import { MS_PER_SEC } from "../format";
+import { TransferStats } from "../stats";
 import type { ServeEvent } from "./serve";
 
-/// How far back the upload rate looks.
+/** How far back the upload rate looks. */
 const RATE_WINDOW_MS = 5_000;
 
 /** A serve at a glance, kept up to date from its events. */
@@ -18,12 +20,12 @@ export class ServeStatus {
     reconnecting = false;
     private ends: number | undefined;
     /** What was sent by when, one sample per {@link ServeStatus.rate}. */
-    private samples: [at: number, sent: number][] = [];
+    private rates = new TransferStats(RATE_WINDOW_MS);
 
     record(event: ServeEvent, now = Date.now()): void {
         switch (event.type) {
             case "serving":
-                this.ends = now + event.expiresInSecs * 1000;
+                this.ends = now + event.expiresInSecs * MS_PER_SEC;
                 break;
             case "reconnecting":
                 this.reconnecting = true;
@@ -48,14 +50,11 @@ export class ServeStatus {
         }
     }
 
-    /** Bytes per second over the last few seconds, as of `now`. Meant to be asked about once a second. */
+    /** Bytes per second over the last few seconds, as of `now`. Meant to be asked once a second. */
     rate(now = Date.now()): number {
-        while (this.samples.length > 0 && now - this.samples[0][0] > RATE_WINDOW_MS) {
-            this.samples.shift();
-        }
-        this.samples.push([now, this.sent]);
-        const [at, sent] = this.samples[0];
-        return now > at ? ((this.sent - sent) * 1000) / (now - at) : 0;
+        this.rates.record(this.sent, now);
+
+        return this.rates.bytesPerSec;
     }
 
     /** Milliseconds until serving stops taking receivers, once it began. */

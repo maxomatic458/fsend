@@ -2,20 +2,24 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use axum::http::HeaderName;
+use axum::http::{HeaderName, header::InvalidHeaderName};
 use clap::Parser;
 use fsend_server::{Config, DAILY_PER_IP, DEFAULT_BUDGET_GB, GB, LIVE_PER_IP, TurnConfig};
 use tokio::net::TcpListener;
 use tracing::info;
 
+const DEFAULT_BIND: &str = "0.0.0.0:3001";
+const CLOUDFLARE_IP_HEADER: &str = "cf-connecting-ip";
+
 #[derive(Parser)]
 #[command(name = "fsend-server")]
 #[command(about = "The fsend server: pairs peers and counts the bytes they transfer")]
 struct Args {
-    #[arg(default_value = "0.0.0.0:3001")]
+    /// Address to listen on.
+    #[arg(default_value = DEFAULT_BIND)]
     bind: SocketAddr,
 
-    /// Sessions open at once; more are answered with `busy`.
+    /// Sessions open at once. More are answered with `busy`.
     #[arg(long, default_value_t = Config::default().max_sessions)]
     max_sessions: usize,
 
@@ -27,12 +31,12 @@ struct Args {
     #[arg(long, default_value_t = Config::default().sessions_per_minute)]
     sessions_per_minute: u32,
 
-    /// Header with the client's address, as Cloudflare sets it; empty to use
+    /// Header with the client's address, as Cloudflare sets it. Empty to use
     /// the connection's own when the server is reached directly.
-    #[arg(long, default_value = "cf-connecting-ip")]
-    ip_header: String,
+    #[arg(long, default_value = CLOUDFLARE_IP_HEADER, value_parser = ip_header)]
+    ip_header: std::option::Option<HeaderName>,
 
-    /// SQLite database for transfer stats, created if missing; none are kept without one.
+    /// SQLite database for transfer stats, created if missing. None are kept without one.
     #[arg(long)]
     database: Option<PathBuf>,
 
@@ -44,6 +48,7 @@ struct Args {
     #[arg(long, env = "CF_TURN_API_TOKEN", hide_env_values = true)]
     turn_key_token: Option<String>,
 
+    /// Cloudflare account id.
     #[arg(long, env = "CF_ACCOUNT_ID")]
     cf_account_id: Option<String>,
 
@@ -64,48 +69,58 @@ struct Args {
     turn_daily_per_ip: usize,
 }
 
+fn ip_header(input: &str) -> Result<Option<HeaderName>, InvalidHeaderName> {
+    (!input.is_empty())
+        .then(|| HeaderName::try_from(input))
+        .transpose()
+}
+
+/// TURN from all four Cloudflare settings, or none without any.
+fn turn(args: &Args) -> io::Result<Option<TurnConfig>> {
+    let settings = (
+        &args.turn_key_id,
+        &args.turn_key_token,
+        &args.cf_account_id,
+        &args.cf_analytics_token,
+    );
+    match settings {
+        (Some(key_id), Some(key_token), Some(account_id), Some(analytics_token)) => {
+            Ok(Some(TurnConfig {
+                budget_bytes: args.turn_budget_gb.saturating_mul(GB),
+                live_per_ip: args.turn_live_per_ip,
+                daily_per_ip: args.turn_daily_per_ip,
+                ..TurnConfig::new(
+                    key_id.clone(),
+                    key_token.clone(),
+                    account_id.clone(),
+                    analytics_token.clone(),
+                )
+            }))
+        }
+        (None, None, None, None) => Ok(None),
+        _ => Err(io::Error::other(
+            "TURN needs the key id, its token, the account id and the analytics token",
+        )),
+    }
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
     tracing_subscriber::fmt::init();
 
     let args = Args::parse();
-    let listener = TcpListener::bind(args.bind).await?;
-    info!("listening on {}", args.bind);
-    let ip_header = (!args.ip_header.is_empty())
-        .then(|| HeaderName::try_from(args.ip_header))
-        .transpose()
-        .map_err(io::Error::other)?;
-    let turn = match (
-        args.turn_key_id,
-        args.turn_key_token,
-        args.cf_account_id,
-        args.cf_analytics_token,
-    ) {
-        (Some(key_id), Some(key_token), Some(account_id), Some(analytics_token)) => {
-            let turn = TurnConfig::new(key_id, key_token, account_id, analytics_token);
-            Some(TurnConfig {
-                budget_bytes: args.turn_budget_gb * GB,
-                live_per_ip: args.turn_live_per_ip,
-                daily_per_ip: args.turn_daily_per_ip,
-                ..turn
-            })
-        }
-        (None, None, None, None) => None,
-        _ => {
-            return Err(io::Error::other(
-                "TURN needs the key id, its token, the account id and the analytics token",
-            ));
-        }
-    };
-    info!(turn = turn.is_some(), "starting");
     let config = Config {
         max_sessions: args.max_sessions,
         connections_per_ip: args.connections_per_ip,
         sessions_per_minute: args.sessions_per_minute,
-        ip_header,
-        database: args.database,
-        turn,
+        ip_header: args.ip_header.clone(),
+        database: args.database.clone(),
+        turn: turn(&args)?,
         ..Config::default()
     };
+
+    let listener = TcpListener::bind(args.bind).await?;
+    info!(addr = %listener.local_addr()?, turn = config.turn.is_some(), "listening");
+
     fsend_server::serve(listener, config).await
 }

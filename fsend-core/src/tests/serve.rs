@@ -5,14 +5,13 @@ use std::sync::Mutex;
 use fsend_proto::peer::resume::{Conflict, ConflictPolicy};
 use fsend_proto::peer::{Entry, Offer};
 use fsend_proto::relay::Error as RelayError;
-use fsend_proto::stats::Platform;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
 
 use super::*;
 use crate::transfer::test_support::{
-    APP, sample_tree, server_url, snapshot, start_server, start_server_with,
+    TRANSFER_TIMEOUT, client, sample_tree, server_url, snapshot, start_server, start_server_with,
 };
 use crate::{ReceiveHandler, async_trait, build_offer};
 
@@ -20,15 +19,10 @@ const OPTIONS: ServeOptions = ServeOptions {
     max_receivers: 16,
     compress: true,
 };
-
-fn client(server_url: Url) -> Client {
-    Client {
-        server_url,
-        app: APP.into(),
-        platform: Platform::Cli,
-        telemetry: false,
-    }
-}
+/// Small enough to await on a small stack.
+const MAX_FUTURE_BYTES: usize = 4 * 1024;
+/// A served code with the right nameplate and the wrong password.
+const WRONG_PASSWORD: &str = "00000000";
 
 /// A serve's events as lines, without progress.
 #[derive(Default)]
@@ -70,6 +64,7 @@ impl Log {
             if self.lines().iter().any(|l| l == line) {
                 return;
             }
+
             changed.await;
         }
     }
@@ -86,6 +81,7 @@ impl ReceiveHandler for Receiver {
         if let Some(gate) = self.gate.take() {
             let _ = gate.await;
         }
+
         true
     }
 
@@ -102,7 +98,7 @@ async fn receive(client: &Client, code: &Code, out: &Path) -> Result<(), Error> 
 }
 
 /// Serves a fresh `album` with `client` and `options` while `body` runs, then
-/// cancels the serve unless it ended. Returns both results.
+/// cancels the serve unless it ended. Returns both results and the fixture.
 async fn serving<T>(
     client: &Client,
     options: ServeOptions,
@@ -133,9 +129,10 @@ async fn serving<T>(
         result
     };
     let both = async { tokio::join!(serve, body) };
-    let (served, result) = timeout(Duration::from_secs(120), both)
+    let (served, result) = timeout(TRANSFER_TIMEOUT, both)
         .await
         .expect("the serve hung");
+
     (served, result, fixture)
 }
 
@@ -176,6 +173,7 @@ async fn each_receiver_gets_a_transfer_of_its_own() {
         assert!(fixture.received(out));
     }
     let lines = fixture.log.lines();
+
     for n in 1..=3 {
         for what in ["joined", "paired", "connected", "started", "done"] {
             let line = format!("{n} {what}");
@@ -189,7 +187,7 @@ async fn a_wrong_code_fails_only_its_receiver() {
     let host = client(start_server().await);
     let (served, (wrong, right), fixture) = serving(&host, OPTIONS, async |fixture| {
         let code = fixture.key.code();
-        let wrong = Code::new(&code.nameplate(), "00000000").unwrap();
+        let wrong = Code::new(&code.nameplate(), WRONG_PASSWORD).unwrap();
         let wrong = receive(&host, &wrong, &fixture.out("wrong")).await;
         (wrong, receive(&host, &code, &fixture.out("right")).await)
     })
@@ -203,10 +201,8 @@ async fn a_wrong_code_fails_only_its_receiver() {
     right.unwrap();
     assert!(fixture.received(&fixture.out("right")));
     let lines = fixture.log.lines();
-    assert!(
-        lines[2].starts_with("1 failed: pairing failed"),
-        "{lines:?}"
-    );
+    let failed = format!("1 failed: {}", Error::Pairing(PairingError::WrongCode));
+    assert!(lines.contains(&failed), "{lines:?}");
     assert!(lines.contains(&"2 done".into()), "{lines:?}");
 }
 
@@ -215,14 +211,16 @@ async fn a_flood_of_wrong_codes_turns_receivers_away_for_a_while() {
     let host = client(start_server().await);
     let (served, (wrong, later), fixture) = serving(&host, OPTIONS, async |fixture| {
         let code = fixture.key.code();
-        let guess = Code::new(&code.nameplate(), "00000000").unwrap();
+        let guess = Code::new(&code.nameplate(), WRONG_PASSWORD).unwrap();
         let mut wrong = 0;
+
         let turned_away = loop {
             let result = receive(&host, &guess, &fixture.out("guess")).await;
             let guessed = matches!(result, Err(Error::Pairing(PairingError::WrongCode)));
             if !guessed || wrong == 2 * WRONG_CODES {
                 break result;
             }
+
             wrong += 1;
             // The server counts it once its side ends too.
             let failed = Error::Pairing(PairingError::WrongCode);
@@ -231,6 +229,7 @@ async fn a_flood_of_wrong_codes_turns_receivers_away_for_a_while() {
                 .wait_for(&format!("{wrong} failed: {failed}"))
                 .await;
         };
+
         assert!(
             matches!(turned_away, Err(Error::Relay(RelayError::SenderBusy))),
             "{turned_away:?}"
@@ -238,6 +237,7 @@ async fn a_flood_of_wrong_codes_turns_receivers_away_for_a_while() {
         // Enough time for the next try.
         let refill = Duration::from_secs(1) / WRONG_CODES_PER_SEC;
         tokio::time::sleep(refill * 3 / 2).await;
+
         (wrong, receive(&host, &code, &fixture.out("later")).await)
     })
     .await;
@@ -267,6 +267,7 @@ async fn cancelling_a_serve_ends_its_transfers() {
             fixture.log.wait_for(&cancelled).await;
             open.send(()).unwrap();
         };
+
         tokio::join!(receiving, cancelling).0
     })
     .await;
@@ -299,8 +300,10 @@ async fn receivers_past_the_limit_are_turned_away() {
             fixture.log.wait_for("1 paired").await;
             let second = receive(&host, &code, &fixture.out("second")).await;
             open.send(()).unwrap();
+
             second
         };
+
         tokio::join!(first, second)
     })
     .await;
@@ -319,9 +322,10 @@ async fn receivers_past_the_limit_are_turned_away() {
 
 #[tokio::test]
 async fn serving_ends_when_its_time_is_up_and_its_transfers_are_done() {
+    const SERVE_TTL: Duration = Duration::from_secs(1);
     let host = client(
         start_server_with(fsend_server::Config {
-            serve_ttl: Duration::from_secs(1),
+            serve_ttl: SERVE_TTL,
             ..fsend_server::Config::default()
         })
         .await,
@@ -334,13 +338,14 @@ async fn serving_ends_when_its_time_is_up_and_its_transfers_are_done() {
         let receiving = host.receive(&code, &out, &mut late, CancellationToken::new());
         let deciding = async {
             fixture.log.wait_for("1 paired").await;
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            tokio::time::sleep(SERVE_TTL * 3 / 2).await;
             open.send(()).unwrap();
         };
         let (received, ()) = tokio::join!(receiving, deciding);
         // Nobody serves it once the serve returns.
         fixture.log.wait_for("1 done").await;
         let after = receive(&host, &code, &fixture.out("after")).await;
+
         (received, after, out)
     })
     .await;
@@ -375,9 +380,11 @@ async fn serving_a_key_again_takes_its_code_over() {
             let out = fixture.out("out");
             let received = receive(&host, &fixture.key.code(), &out).await;
             cancel.cancel();
+
             (received, out)
         };
         let (again, received) = tokio::join!(again, receiving);
+
         (again, (received, elsewhere.lines()))
     })
     .await;
@@ -403,6 +410,7 @@ async fn serving_goes_on_after_losing_the_relay() {
         proxy.cut();
         fixture.log.wait_for("reconnected").await;
         let out = fixture.out("out");
+
         (receive(&receiver, &fixture.key.code(), &out).await, out)
     })
     .await;
@@ -434,6 +442,7 @@ async fn a_file_that_changed_ends_serving() {
             .open(&changed)
             .unwrap();
         std::io::Write::write_all(&mut file, b"more").unwrap();
+
         receive(&host, &fixture.key.code(), &fixture.out("out")).await
     })
     .await;
@@ -450,23 +459,27 @@ async fn a_file_that_changed_ends_serving() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn wrong_codes_pass_in_a_burst_then_one_a_second() {
+async fn wrong_codes_pass_in_a_burst_then_at_a_steady_rate() {
+    let refill = Duration::from_secs(1) / WRONG_CODES_PER_SEC;
     let mut wrong = WrongCodes::new();
+
     for _ in 0..WRONG_CODES {
         assert!(wrong.allow());
         wrong.count();
     }
+
     assert!(!wrong.allow());
-    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::advance(refill).await;
     assert!(wrong.allow());
 
     // Receivers that were already pairing when it ran out are made up for.
     for _ in 0..3 {
         wrong.count();
     }
-    tokio::time::advance(Duration::from_secs(2)).await;
+
+    tokio::time::advance(refill * 2).await;
     assert!(!wrong.allow());
-    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::advance(refill).await;
     assert!(wrong.allow());
 }
 
@@ -479,6 +492,7 @@ fn serving_can_be_spawned() {
         let cancel = CancellationToken::new();
         let _ = (client.serve(&key, &outgoing, OPTIONS, &on_event, cancel)).await;
     }
+
     let host = client("http://localhost".parse().unwrap());
     spawnable(serve(host, ServeKey::random(), Outgoing::default()));
 }
@@ -507,6 +521,7 @@ impl Proxy {
                 });
             }
         });
+
         Self { url, cut }
     }
 
@@ -516,7 +531,6 @@ impl Proxy {
     }
 }
 
-/// Small enough to await on a small stack.
 #[test]
 fn a_serve_is_a_small_future() {
     let host = client("http://localhost".parse().unwrap());
@@ -529,5 +543,5 @@ fn a_serve_is_a_small_future() {
         &on_event,
         CancellationToken::new(),
     );
-    assert!(std::mem::size_of_val(&serve) < 4 * 1024);
+    assert!(std::mem::size_of_val(&serve) < MAX_FUTURE_BYTES);
 }

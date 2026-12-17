@@ -3,13 +3,13 @@ import { runSend } from "../lib/transfer/send";
 import { runServe } from "../lib/transfer/serve";
 import { ServeStatus } from "../lib/transfer/serveStatus";
 import { buildOffer, offerSize } from "../lib/files/tree";
-import { createTransferRun, stepOf } from "./createTransferRun";
+import { createTransferRun, percentOf, stepOf } from "./createTransferRun";
 import type { SelectedEntry } from "../lib/types";
 import { MAX_RECEIVERS, type Algorithm } from "../lib/proto";
 
-/// How the files are checksummed, if the user asks for checksums.
+/** How the files are checksummed, if the user asks for checksums. */
 const ALGORITHM: Algorithm = "sha256";
-/// How often a serve's numbers are brought up to date.
+/** How often a serve's numbers are brought up to date. */
 const STATUS_REFRESH_MS = 1_000;
 
 /** What a serve shows. */
@@ -38,9 +38,9 @@ const snapshot = (status: ServeStatus): ServeSnapshot => ({
 
 export interface SelectedItem {
     entry: SelectedEntry;
-    /// null while measuring
+    /** Null while measuring. */
     sizeBytes: number | null;
-    /// Why it could not be measured.
+    /** Why it could not be measured. */
     error?: string;
 }
 
@@ -54,7 +54,7 @@ type SendState =
     | "transferring"
     | "completed"
     | "serving"
-    /// The time to serve is up.
+    /** The time to serve is up. */
     | "served"
     | "error";
 
@@ -65,15 +65,15 @@ export function createSendSession() {
     const [items, setItems] = createSignal<SelectedItem[]>([]);
     const [shareCode, setShareCode] = createSignal("");
     const [expiresAtMs, setExpiresAtMs] = createSignal(0);
-    /// Whether every file is offered with its checksum.
+    /** Whether every file is offered with its checksum. */
     const [checksums, setChecksums] = createSignal(false);
-    /// 0-100 while the files are read for their checksums.
+    /** 0-100 while the files are read for their checksums. */
     const [hashed, setHashed] = createSignal(0);
-    /// Whether the files are served under one code to any number of receivers.
+    /** Whether the files are served under one code to any number of receivers. */
     const [serve, setServe] = createSignal(false);
-    /// Of an earlier serve, to serve under its code again.
+    /** Of an earlier serve, to serve under its code again. */
     const [key, setKey] = createSignal("");
-    /// The key of the running serve.
+    /** The key of the running serve. */
     const [servedKey, setServedKey] = createSignal("");
     const [status, setStatus] = createSignal<ServeSnapshot | null>(null);
     let ticker: ReturnType<typeof setInterval> | undefined;
@@ -102,10 +102,8 @@ export function createSendSession() {
     };
 
     const add = (added: SelectedEntry[]) => {
-        const pending: SelectedItem[] = added.map((entry) => ({
-            entry,
-            sizeBytes: null,
-        }));
+        const pending: SelectedItem[] = added.map((entry) => ({ entry, sizeBytes: null }));
+
         setItems((current) => [...current, ...pending]);
         for (const item of pending) void measure(item);
     };
@@ -117,11 +115,22 @@ export function createSendSession() {
     // Events of an earlier attempt that are still on their way are ignored.
     let attempt = 0;
 
+    const onHashing = (done: number, total: number) => {
+        setHashed(percentOf(done, total));
+        setState(done < total ? "hashing" : "connecting");
+    };
+
+    const onError = (message: string) => {
+        run.setError(message);
+        setState("error");
+    };
+
     const start = () => {
         if (entries().length === 0) return;
         const signal = run.beginAttempt();
         const current = ++attempt;
         setState("connecting");
+
         if (serve()) {
             startServing(signal, current);
             return;
@@ -133,8 +142,7 @@ export function createSendSession() {
                 if (current !== attempt) return;
                 switch (event.type) {
                     case "hashing":
-                        setHashed(event.total > 0 ? (event.done / event.total) * 100 : 100);
-                        setState(event.done < event.total ? "hashing" : "connecting");
+                        onHashing(event.done, event.total);
                         break;
                     case "code":
                         setShareCode(event.code);
@@ -163,8 +171,7 @@ export function createSendSession() {
                         break;
                     case "error":
                         run.tracker.cleanup();
-                        run.setError(event.message);
-                        setState("error");
+                        onError(event.message);
                         break;
                 }
             },
@@ -176,6 +183,7 @@ export function createSendSession() {
     const startServing = (signal: AbortSignal, current: number) => {
         const served = new ServeStatus();
         const refresh = () => setStatus(snapshot(served));
+
         runServe(
             entries(),
             (event) => {
@@ -183,8 +191,7 @@ export function createSendSession() {
                 served.record(event);
                 switch (event.type) {
                     case "hashing":
-                        setHashed(event.total > 0 ? (event.done / event.total) * 100 : 100);
-                        setState(event.done < event.total ? "hashing" : "connecting");
+                        onHashing(event.done, event.total);
                         break;
                     case "serving":
                         setShareCode(event.code);
@@ -200,8 +207,7 @@ export function createSendSession() {
                         break;
                     case "error":
                         stopTicking();
-                        run.setError(event.message);
-                        setState("error");
+                        onError(event.message);
                         break;
                 }
             },
@@ -214,7 +220,7 @@ export function createSendSession() {
         );
     };
 
-    /// Back to the selection, which is kept.
+    /** Back to the selection, which is kept. */
     const reset = () => {
         attempt++;
         stopTicking();
@@ -222,6 +228,12 @@ export function createSendSession() {
         setState("selecting");
         setShareCode("");
         run.setError("");
+    };
+
+    /** Cancels the attempt, or stops serving, back to the selection. */
+    const stop = () => {
+        run.abort();
+        reset();
     };
 
     return {
@@ -250,17 +262,12 @@ export function createSendSession() {
         add,
         remove,
         start,
-        /// Back to an empty selection.
+        /** Back to an empty selection. */
         cancel: () => {
-            run.abort();
-            reset();
+            stop();
             setItems([]);
         },
-        /// Stops serving, back to the selection.
-        stop: () => {
-            run.abort();
-            reset();
-        },
+        stop,
         reset,
     };
 }

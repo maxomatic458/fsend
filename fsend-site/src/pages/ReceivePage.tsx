@@ -1,4 +1,4 @@
-import { createEffect, on, Show } from "solid-js";
+import { createEffect, on, Show, type JSX } from "solid-js";
 import { isServer } from "solid-js/web";
 import { useLocation, useNavigate } from "@solidjs/router";
 import { Title, Meta, Link } from "@solidjs/meta";
@@ -17,7 +17,25 @@ import { Button } from "../components/Button";
 import { Choice } from "../components/Choice";
 import { Busy } from "../components/Busy";
 import { StorageUsage } from "../components/StorageUsage";
+import { Field } from "../components/Field";
+import { Finished } from "../components/Finished";
 import { formatBytes, plural } from "../lib/format";
+
+function Note(props: { children: JSX.Element }) {
+    return <p class="text-[13px] text-ink-faint">{props.children}</p>;
+}
+
+/** How many existing entries were skipped or replaced, if any. */
+function Conflicts(props: { verb: string; count: number; one: string; many: string }) {
+    return (
+        <Show when={props.count > 0}>
+            <Note>
+                {props.verb} {plural(props.count, props.one, props.many)} that differed from the
+                offer.
+            </Note>
+        </Show>
+    );
+}
 
 export function ReceivePage() {
     const navigate = useNavigate();
@@ -25,8 +43,29 @@ export function ReceivePage() {
     const receive = createReceiveSession();
     const toFs = () => receive.mode() === "fs";
     const toFolder = () => toFs() && receive.kind() === "picked";
-    /// Held in memory: chosen, or because browser storage had no room.
+    /** Held in memory: chosen, or because browser storage had no room. */
     const inMemory = () => !toFs() || receive.heldInMemory();
+
+    /** The accept button's label once accepted, while the transfer gets ready. */
+    const preparing = () => {
+        const verifying = receive.verifying();
+        if (!receive.accepted()) return undefined;
+        if (verifying === null) return "Connecting...";
+
+        return `Verifying Existing Files... ${Math.floor(verifying)}%`;
+    };
+
+    const hint = () => {
+        const packing = receive.packing();
+        if (packing !== null) return `Packing the zip... ${Math.round(packing)}%`;
+        if (receive.state() !== "transferring") return undefined;
+        if (receive.heldInMemory()) {
+            return "Browser storage had no room, so this transfer is held in memory. Keep this tab open until it finishes.";
+        }
+        if (!inMemory()) return "Cancelling keeps what has arrived, so you can resume later.";
+
+        return "Keep this tab open until the transfer finishes.";
+    };
 
     // Swallows stray drops so they don't open the file.
     createWindowDropTarget(() => {});
@@ -66,9 +105,9 @@ export function ReceivePage() {
                 open={receive.pendingLink() !== null}
                 title="Receive From the New Link?"
                 message={
-                    !inMemory()
-                        ? "This cancels the current transfer. What has arrived so far stays, so it can resume later."
-                        : "This cancels the current transfer."
+                    inMemory()
+                        ? "This cancels the current transfer."
+                        : "This cancels the current transfer. What has arrived so far stays, so it can resume later."
                 }
                 confirmLabel="Cancel and Switch"
                 cancelLabel="Keep Transfer"
@@ -96,7 +135,7 @@ export function ReceivePage() {
                         <CodeInput
                             value={receive.code()}
                             onInput={receive.setCode}
-                            onComplete={() => receive.isReady() && receive.start()}
+                            onComplete={receive.start}
                         />
 
                         <div class="w-full flex flex-col gap-3">
@@ -136,20 +175,22 @@ export function ReceivePage() {
                             </Show>
 
                             <Show when={toFolder()}>
-                                <div class="flex gap-2.5">
-                                    <div class="flex-1 min-w-0 flex items-center px-4 py-3 border border-line rounded-lg bg-surface-2 text-ink truncate">
-                                        {receive.folder()?.name ?? "No folder selected"}
-                                    </div>
-                                    <Button
-                                        onClick={receive.chooseFolder}
-                                        class="whitespace-nowrap"
-                                    >
-                                        <span class="flex items-center gap-2">
-                                            <FiFolder class="w-4 h-4" />
-                                            Choose Folder
-                                        </span>
-                                    </Button>
-                                </div>
+                                <Field
+                                    class="text-ink"
+                                    action={
+                                        <Button
+                                            onClick={receive.chooseFolder}
+                                            class="whitespace-nowrap"
+                                        >
+                                            <span class="flex items-center gap-2">
+                                                <FiFolder class="w-4 h-4" />
+                                                Choose Folder
+                                            </span>
+                                        </Button>
+                                    }
+                                >
+                                    {receive.folder()?.name ?? "No folder selected"}
+                                </Field>
                                 <label class="flex items-center justify-between gap-3 text-sm text-ink-dim">
                                     If Files Already Exist
                                     <select
@@ -203,13 +244,7 @@ export function ReceivePage() {
                             <FileOffer
                                 offer={offer()}
                                 inMemory={!toFs()}
-                                busy={
-                                    !receive.accepted()
-                                        ? undefined
-                                        : receive.verifying() === null
-                                          ? "Connecting..."
-                                          : `Verifying Existing Files... ${Math.floor(receive.verifying()!)}%`
-                                }
+                                busy={preparing()}
                                 onAccept={receive.acceptOffer}
                                 onReject={receive.rejectOffer}
                             />
@@ -238,17 +273,7 @@ export function ReceivePage() {
                         progress={receive.progress}
                         verb="received"
                         connection={receive.connection()}
-                        hint={
-                            receive.packing() !== null
-                                ? `Packing the zip... ${Math.round(receive.packing()!)}%`
-                                : receive.state() !== "transferring"
-                                  ? undefined
-                                  : receive.heldInMemory()
-                                    ? "Browser storage had no room, so this transfer is held in memory. Keep this tab open until it finishes."
-                                    : !inMemory()
-                                      ? "Cancelling keeps what has arrived, so you can resume later."
-                                      : "Keep this tab open until the transfer finishes."
-                        }
+                        hint={hint()}
                         actions={
                             <Show when={receive.state() === "transferring" && !inMemory()}>
                                 <Button tone="ghost" size="sm" onClick={cancelTransfer}>
@@ -259,54 +284,32 @@ export function ReceivePage() {
                     />
 
                     <Show when={receive.state() === "completed"}>
-                        <div class="text-center">
-                            <p class="text-ok font-semibold text-lg mb-4">
-                                All files received successfully!
-                            </p>
-                            <p class="text-ink-muted mb-4">
+                        <Finished title="All files received successfully!" onHome={goBack}>
+                            <p class="text-ink-muted">
                                 {formatBytes(receive.progress.totalTransferredBytes)}{" "}
                                 {toFolder()
                                     ? `saved to ${receive.folder()?.name}`
                                     : "should now be downloading in your browser"}
                             </p>
-
                             <Show when={receive.offered()?.checksums}>
-                                <p class="text-[13px] text-ink-faint mb-4">
-                                    Checksums have been validated for every received file.
-                                </p>
+                                <Note>Checksums have been validated for every received file.</Note>
                             </Show>
-                            <Show when={receive.conflicts().skipped > 0}>
-                                <p class="text-[13px] text-ink-faint mb-4">
-                                    Skipped{" "}
-                                    {plural(
-                                        receive.conflicts().skipped,
-                                        "existing entry",
-                                        "existing entries",
-                                    )}{" "}
-                                    that differed from the offer.
-                                </p>
-                            </Show>
-                            <Show when={receive.conflicts().replaced > 0}>
-                                <p class="text-[13px] text-ink-faint mb-4">
-                                    Replaced{" "}
-                                    {plural(
-                                        receive.conflicts().replaced,
-                                        "existing file",
-                                        "existing files",
-                                    )}{" "}
-                                    that differed from the offer.
-                                </p>
-                            </Show>
-
+                            <Conflicts
+                                verb="Skipped"
+                                count={receive.conflicts().skipped}
+                                one="existing entry"
+                                many="existing entries"
+                            />
+                            <Conflicts
+                                verb="Replaced"
+                                count={receive.conflicts().replaced}
+                                one="existing file"
+                                many="existing files"
+                            />
                             <Show when={!toFolder()}>
-                                <p class="text-[13px] text-ink-faint mb-4">
-                                    The files will download shortly!
-                                </p>
+                                <Note>The files will download shortly!</Note>
                             </Show>
-                            <Button tone="accent" onClick={goBack}>
-                                Back to Home
-                            </Button>
-                        </div>
+                        </Finished>
                     </Show>
                 </Show>
 

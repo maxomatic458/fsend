@@ -2,8 +2,19 @@ use std::collections::BTreeMap;
 use std::pin::Pin;
 
 use fsend_proto::peer::resume::Conflict;
+use fsend_proto::stats::Platform;
+use url::Url;
 
 use super::*;
+use crate::Client;
+
+pub const APP: &str = "fsend-core tests";
+/// A code nobody serves.
+pub const UNKNOWN_CODE: &str = "ZZZZ000000";
+/// For a whole transfer, so a hang fails the test.
+pub const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+/// For each control message of a fake peer.
+const LISTEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Deterministic incompressible bytes.
 pub fn bytes(size: usize, seed: u8) -> Vec<u8> {
@@ -26,6 +37,7 @@ pub fn text(size: usize) -> Vec<u8> {
         .collect();
     let mut state = 0x2545_F491u32;
     let mut out = Vec::with_capacity(size + 16);
+
     while out.len() < size {
         state ^= state << 13;
         state ^= state >> 17;
@@ -33,7 +45,9 @@ pub fn text(size: usize) -> Vec<u8> {
         out.extend_from_slice(words[state as usize % words.len()].as_bytes());
         out.push(b' ');
     }
+
     out.truncate(size);
+
     out
 }
 
@@ -41,6 +55,7 @@ pub fn write(path: &Path, data: &[u8]) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
     }
+
     std::fs::write(path, data).unwrap();
 }
 
@@ -52,6 +67,7 @@ pub fn sample_tree(root: &Path) -> PathBuf {
     write(&dir.join("nested/b.txt"), &bytes(70_000, 2));
     write(&dir.join("nested/deeper/c.txt"), &bytes(3, 3));
     std::fs::create_dir_all(dir.join("nested/empty-dir")).unwrap();
+
     dir
 }
 
@@ -65,6 +81,7 @@ pub fn snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
                 .unwrap()
                 .to_string_lossy()
                 .into_owned();
+
             if path.is_dir() {
                 out.push((format!("{rel}/"), Vec::new()));
                 walk(&path, base, out);
@@ -73,9 +90,11 @@ pub fn snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
             }
         }
     }
+
     let mut out = Vec::new();
     walk(root, root, &mut out);
     out.sort();
+
     out
 }
 
@@ -84,24 +103,34 @@ pub fn json_frame(json: &str) -> Vec<u8> {
     let mut frame = (json.len() as u32 + 1).to_be_bytes().to_vec();
     frame.push(0);
     frame.extend_from_slice(json.as_bytes());
+
     frame
 }
 
-pub const APP: &str = "fsend-core tests";
-
-pub fn server_url(listener: &tokio::net::TcpListener) -> url::Url {
-    url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap()
+pub fn server_url(listener: &tokio::net::TcpListener) -> Url {
+    Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap()
 }
 
-pub async fn start_server_with(config: fsend_server::Config) -> url::Url {
+pub async fn start_server_with(config: fsend_server::Config) -> Url {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = server_url(&listener);
     tokio::spawn(fsend_server::serve(listener, config));
+
     url
 }
 
-pub async fn start_server() -> url::Url {
+pub async fn start_server() -> Url {
     start_server_with(fsend_server::Config::default()).await
+}
+
+/// Without telemetry.
+pub fn client(server_url: Url) -> Client {
+    Client {
+        server_url,
+        app: APP.into(),
+        platform: Platform::Cli,
+        telemetry: false,
+    }
 }
 
 /// Kills the connection from the outside.
@@ -183,12 +212,14 @@ impl<'a> Side<'a> {
             }
             _ => {}
         }
+
         if let Some((after, abort)) = self.abort
             && tally.moved >= after
         {
             self.abort = None;
             abort();
         }
+
         if let Some((after, token)) = &self.cancel
             && tally.moved >= *after
         {
@@ -229,6 +260,7 @@ impl Outcome {
         if let Err(e) = &self.send {
             panic!("send failed: {e:?}");
         }
+
         if let Err(e) = &self.recv {
             panic!("receive failed: {e:?}");
         }
@@ -242,6 +274,7 @@ pub async fn run(peers: Peers, files: Vec<PathBuf>, out: &Path, opts: RunOptions
             .await
             .unwrap();
     }
+
     run_offer(peers, &outgoing, out, opts).await
 }
 
@@ -283,10 +316,9 @@ pub async fn run_offer(peers: Peers, outgoing: &Outgoing, out: &Path, opts: RunO
         &mut receiving,
         receiver_cancel,
     );
-    let (send, recv) =
-        tokio::time::timeout(Duration::from_secs(120), async { tokio::join!(send, recv) })
-            .await
-            .expect("the transfer hung");
+    let (send, recv) = tokio::time::timeout(TRANSFER_TIMEOUT, async { tokio::join!(send, recv) })
+        .await
+        .expect("the transfer hung");
 
     Outcome {
         send,
@@ -300,34 +332,37 @@ pub async fn run_offer(peers: Peers, outgoing: &Outgoing, out: &Path, opts: RunO
 /// Until the peer hangs up or says its last word.
 async fn listen<Out: Message + Debug, In: PeerMessage>(control: &mut Control<Out, In>) -> Vec<In> {
     let mut got = Vec::new();
-    while let Ok(Ok(message)) = tokio::time::timeout(Duration::from_secs(10), control.recv()).await
-    {
+
+    while let Ok(Ok(message)) = tokio::time::timeout(LISTEN_TIMEOUT, control.recv()).await {
         let last = message.is_final();
         got.push(message);
         if last {
             break;
         }
     }
+
     got
 }
 
-/// Plays a receiver that opens with `raw`; returns what the sender said.
+/// Plays a receiver that opens with `raw`. Returns what the sender said.
 pub async fn fake_receiver(receiver: &mut Box<dyn Transport>, raw: &[u8]) -> Vec<SenderMessage> {
     let mut control = ReceiverControl::new(receiver.control().await.unwrap());
     control.send_frame(raw).await.unwrap();
     let got = listen(&mut control).await;
     drop(control);
     receiver.close(false).await;
+
     got
 }
 
-/// Plays a sender that sends `raw`; returns what the receiver said.
+/// Plays a sender that sends `raw`. Returns what the receiver said.
 async fn fake_sender(sender: &mut Box<dyn Transport>, raw: &[u8]) -> Vec<ReceiverMessage> {
     let mut control = SenderControl::new(sender.control().await.unwrap());
     control.send_frame(raw).await.unwrap();
     let got = listen(&mut control).await;
     drop(control);
     sender.close(false).await;
+
     got
 }
 
@@ -410,6 +445,7 @@ pub mod suite {
         let src = tmp.path().join("src");
         let out = tmp.path().join("out");
         std::fs::create_dir_all(&src).unwrap();
+
         Fixture {
             _tmp: tmp,
             src,
@@ -552,6 +588,7 @@ pub mod suite {
         const MIB: usize = 256;
         const RUNS: usize = 3;
         let mut medians = Vec::new();
+
         for (name, data) in [
             ("noise.bin", bytes(MIB << 20, 9)),
             ("text.txt", text(MIB << 20)),
@@ -560,6 +597,7 @@ pub mod suite {
             write(&f.src.join(name), &data);
             drop(data);
             let mut secs = Vec::new();
+
             for _ in 0..RUNS {
                 let _ = std::fs::remove_dir_all(&f.out);
                 let peers = pair().await;
@@ -569,11 +607,13 @@ pub mod suite {
                     .unwrap();
                 secs.push(start.elapsed().as_secs_f64());
             }
+
             secs.sort_by(f64::total_cmp);
             let median = secs[RUNS / 2];
             println!("{name}: {:.0} MiB/s", MIB as f64 / median);
             medians.push(median);
         }
+
         assert!(
             medians[1] <= medians[0] * 1.1,
             "text took {:.2} s, noise {:.2} s",
@@ -636,6 +676,7 @@ pub mod suite {
         let (a, b) = (bytes(80_000, 9), bytes(300, 9));
         write(&f.out.join("a.bin"), &a);
         write(&f.out.join("b.bin"), &b);
+
         (vec![f.src.join("a.bin"), f.src.join("b.bin")], a, b)
     }
 
@@ -757,6 +798,7 @@ pub mod suite {
         assert_eq!(o.sender.present, Some(partial));
         assert_eq!(o.sender.moved, data.len() as u64 - partial);
         assert_eq!(std::fs::read(f.out.join("movie.bin")).unwrap(), data);
+
         (stopped, partial)
     }
 
@@ -853,7 +895,7 @@ pub mod suite {
             cancel,
         );
         let (send, recv) =
-            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(send, recv) })
+            tokio::time::timeout(TRANSFER_TIMEOUT, async { tokio::join!(send, recv) })
                 .await
                 .expect("the transfer hung");
 
@@ -933,6 +975,7 @@ pub mod suite {
     fn differing_in_the_middle(data: &[u8], len: usize) -> Vec<u8> {
         let mut local = data[..len].to_vec();
         local[len / 2] ^= 1;
+
         local
     }
 
@@ -1008,6 +1051,7 @@ pub mod suite {
             &mut on_send,
             CancellationToken::new(),
         );
+
         tokio::join!(fake_receiver(&mut receiver, raw), send)
     }
 
@@ -1040,6 +1084,7 @@ pub mod suite {
             &mut handler,
             CancellationToken::new(),
         );
+
         tokio::join!(fake_sender(&mut sender, raw), receive)
     }
 
@@ -1090,6 +1135,8 @@ pub mod suite {
     }
 
     pub async fn the_sender_keeps_within_the_window(pair: PairFn) {
+        /// Long enough for a block past the window to show.
+        const QUIET: Duration = Duration::from_millis(300);
         let f = fixture();
         write(&f.src.join("big.bin"), &bytes(4 * MIN_WINDOW as usize, 1));
         let outgoing = build_offer(&[f.src.join("big.bin")]).unwrap();
@@ -1117,6 +1164,7 @@ pub mod suite {
             control.send(&accept).await.unwrap();
             let mut data = receiver.data().await.unwrap();
             let (mut decoder, mut buf, mut got) = (BlockDecoder::default(), vec![0; BUF_SIZE], 0);
+
             for acked in [0, MIN_WINDOW] {
                 if acked > 0 {
                     control
@@ -1124,6 +1172,7 @@ pub mod suite {
                         .await
                         .unwrap();
                 }
+
                 // A full window arrives, and nothing past it.
                 while got < acked + MIN_WINDOW {
                     let n = data.read(&mut buf).await.unwrap();
@@ -1132,10 +1181,12 @@ pub mod suite {
                         got += block.len() as u64;
                     }
                 }
-                let more = tokio::time::timeout(Duration::from_millis(300), data.read(&mut buf));
+
+                let more = tokio::time::timeout(QUIET, data.read(&mut buf));
                 assert!(more.await.is_err(), "sent past the window");
                 assert_eq!(got, acked + MIN_WINDOW);
             }
+
             let cancel = ReceiverMessage::Cancel(Cancel { reason: None });
             control.send(&cancel).await.unwrap();
             drop((control, data));

@@ -1,7 +1,9 @@
 use std::time::Duration;
 
-use axum::http::HeaderName;
-use fsend_proto::relay::{MAX_FRAME_BYTES, MAX_SIGNAL_BYTES, VERSION};
+use fsend_proto::{
+    code::NAMEPLATE_LEN,
+    relay::{MAX_FRAME_BYTES, MAX_SIGNAL_BYTES, VERSION},
+};
 use fsend_server::Config;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
@@ -9,13 +11,13 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{Error, Message};
 
 mod support;
-use support::{Client, paired, start};
+use support::{ANSWER_TIMEOUT, Client, PING, SHORT, create, ip_header, paired, settle, start};
 
 #[tokio::test]
 async fn pairs_and_forwards_signals_both_ways() {
     let url = start(Config::default()).await;
     let (mut sender, nameplate) = Client::create(&url, &["iroh", "webrtc"]).await;
-    assert_eq!(nameplate.len(), 4);
+    assert_eq!(nameplate.len(), NAMEPLATE_LEN);
     let mut receiver = Client::join(&url, &nameplate, &["webrtc", "iroh"]).await;
     // The sender's preference wins.
     let expected = json!({"type": "paired", "transport": "iroh"});
@@ -31,13 +33,14 @@ async fn pairs_and_forwards_signals_both_ways() {
 
 #[tokio::test]
 async fn sessions_report_their_lifetime() {
-    let url = start(Config::default()).await;
-    let mut client = Client::connect(&url).await;
-    client
-        .send(json!({"type": "create", "version": VERSION, "transports": ["webrtc"]}))
-        .await;
-    let created = client.recv().await;
-    assert_eq!(created["expires_in"], 300);
+    let session_ttl = Duration::from_secs(42);
+    let url = start(Config {
+        session_ttl,
+        ..Config::default()
+    })
+    .await;
+    let created = Client::connect(&url).await.try_create().await;
+    assert_eq!(created["expires_in"], session_ttl.as_secs());
 }
 
 #[tokio::test]
@@ -98,6 +101,7 @@ async fn malformed_first_messages_are_protocol_errors() {
         client.send(frame).await;
         client.expect_error("protocol").await;
     }
+
     let mut client = Client::connect(&url).await;
     client.send_binary(&[0, 1]).await;
     client.expect_error("protocol").await;
@@ -107,9 +111,7 @@ async fn malformed_first_messages_are_protocol_errors() {
 async fn unknown_transports_are_protocol_errors() {
     let url = start(Config::default()).await;
     let mut client = Client::connect(&url).await;
-    client
-        .send(json!({"type": "create", "version": VERSION, "transports": ["webrtc", "quic"]}))
-        .await;
+    client.send(create(&["webrtc", "quic"])).await;
     client.expect_error("protocol").await;
 
     let (_sender, nameplate) = Client::create(&url, &["webrtc"]).await;
@@ -148,7 +150,7 @@ async fn text_frames_after_pairing_are_rejected() {
 #[tokio::test]
 async fn unjoined_sessions_expire() {
     let url = start(Config {
-        session_ttl: Duration::from_millis(100),
+        session_ttl: SHORT,
         ..Config::default()
     })
     .await;
@@ -163,7 +165,7 @@ async fn unjoined_sessions_expire() {
 #[tokio::test]
 async fn pairing_has_a_deadline() {
     let url = start(Config {
-        pair_timeout: Duration::from_millis(100),
+        pair_timeout: SHORT,
         ..Config::default()
     })
     .await;
@@ -189,7 +191,7 @@ async fn a_sender_leaving_before_the_join_frees_the_nameplate() {
     sender.0.close(None).await.unwrap();
     assert_eq!(sender.next().await, None);
     // The close handshake can finish before the relay drops the session.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    settle().await;
     Client::join(&url, &nameplate, &["webrtc"])
         .await
         .expect_error("not_found")
@@ -205,14 +207,12 @@ async fn the_session_cap_answers_busy() {
     .await;
     let (sender, _) = Client::create(&url, &["webrtc"]).await;
     let mut second = Client::connect(&url).await;
-    second
-        .send(json!({"type": "create", "version": VERSION, "transports": ["webrtc"]}))
-        .await;
+    second.send(create(&["webrtc"])).await;
     second.expect_error("busy").await;
 
     // Capacity returns once the first session ends.
     drop(sender);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    settle().await;
     Client::create(&url, &["webrtc"]).await;
 }
 
@@ -229,7 +229,7 @@ async fn one_address_has_a_limit_of_connections() {
 
     // Room returns once one closes.
     drop(first);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    settle().await;
     Client::create(&url, &["webrtc"]).await;
 }
 
@@ -257,7 +257,7 @@ async fn one_address_has_a_budget_of_sessions_per_minute() {
 async fn the_proxy_names_the_address_and_ipv6_counts_by_its_64() {
     let url = start(Config {
         connections_per_ip: 1,
-        ip_header: Some(HeaderName::from_static("cf-connecting-ip")),
+        ip_header: ip_header(),
         ..Config::default()
     })
     .await;
@@ -277,6 +277,7 @@ async fn the_proxy_names_the_address_and_ipv6_counts_by_its_64() {
             "created" => assert_eq!(got["type"], "created", "{ip}: {got}"),
             _ => assert_eq!(got, busy, "{ip}"),
         }
+
         held.push(client);
     }
 }
@@ -294,6 +295,7 @@ async fn signals_are_bounded_in_size_per_frame_and_session() {
         for &size in &sizes {
             sender.send_binary(&vec![1; size]).await;
         }
+
         sender.send_binary(&[3]).await;
         sender.expect_error("protocol").await;
     };
@@ -301,6 +303,7 @@ async fn signals_are_bounded_in_size_per_frame_and_session() {
         for &size in &sizes {
             assert_eq!(receiver.recv_binary().await.len(), size);
         }
+
         receiver.expect_error("peer_left").await;
     };
     tokio::join!(forwarding, receiving);
@@ -310,7 +313,7 @@ async fn signals_are_bounded_in_size_per_frame_and_session() {
         .0
         .send(Message::binary(vec![1; MAX_FRAME_BYTES + 1]))
         .await;
-    // The relay drops the connection; the write itself may or may not notice.
+    // The relay drops the connection. The write itself may or may not notice.
     assert!(matches!(
         sent,
         Ok(()) | Err(Error::Io(_) | Error::ConnectionClosed | Error::Protocol(_))
@@ -329,6 +332,7 @@ async fn a_slow_peer_holds_the_sender_back() {
         for i in 0..frames {
             sender.send_binary(&vec![i as u8; MAX_FRAME_BYTES]).await;
         }
+
         // Then reads, answering pings, as a client waiting for its peer does.
         sender.frame().await
     };
@@ -342,6 +346,7 @@ async fn a_slow_peer_holds_the_sender_back() {
         () = receiving => {}
         frame = sending => panic!("the relay told the sender {frame:?}"),
     }
+
     sender.send_binary(&[9]).await;
     assert_eq!(receiver.recv_binary().await, [9]);
 }
@@ -349,28 +354,26 @@ async fn a_slow_peer_holds_the_sender_back() {
 #[tokio::test]
 async fn the_relay_keeps_connections_alive_with_pings() {
     let url = start(Config {
-        ping_interval: Duration::from_millis(50),
+        ping_interval: PING,
         ..Config::default()
     })
     .await;
     let (mut sender, _) = Client::create(&url, &["webrtc"]).await;
-    let frame = timeout(Duration::from_secs(5), sender.0.next())
-        .await
-        .unwrap();
+    let frame = timeout(ANSWER_TIMEOUT, sender.0.next()).await.unwrap();
     assert!(matches!(frame, Some(Ok(Message::Ping(_)))), "{frame:?}");
 }
 
 #[tokio::test]
 async fn a_sender_that_stops_answering_pings_loses_its_session() {
     let url = start(Config {
-        ping_interval: Duration::from_millis(50),
+        ping_interval: PING,
         ..Config::default()
     })
     .await;
-    // A client that reads answers pings; one that has gone quiet does not.
+    // A client that reads answers pings, one that has gone quiet does not.
     let (mut alive, alive_plate) = Client::create(&url, &["webrtc"]).await;
     let (_gone, gone_plate) = Client::create(&url, &["webrtc"]).await;
-    let reading = timeout(Duration::from_millis(400), alive.frame()).await;
+    let reading = timeout(PING * 8, alive.frame()).await;
     assert!(
         reading.is_err(),
         "the answering client is kept: {reading:?}"
